@@ -1,0 +1,248 @@
+#!/bin/sh
+set -eu
+
+start_marker="# >>> zsh-work >>>"
+end_marker="# <<< zsh-work <<<"
+
+repo_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd -P)
+init_file="$repo_dir/init.zsh"
+zshrc="${ZDOTDIR:-$HOME}/.zshrc"
+
+tmp_file=""
+block_file=""
+cleanup() {
+  if [ -n "$tmp_file" ] && [ -f "$tmp_file" ]; then
+    rm -f "$tmp_file"
+  fi
+  if [ -n "$block_file" ] && [ -f "$block_file" ]; then
+    rm -f "$block_file"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+usage() {
+  cat <<USAGE
+Usage: install [install | uninstall | status | --help]
+
+  install     Add a managed block to \${ZDOTDIR:-\$HOME}/.zshrc to load zsh-work functions
+              without overriding existing configuration.
+  uninstall   Remove only the managed zsh-work block from \${ZDOTDIR:-\$HOME}/.zshrc.
+  status      Show installation status and available functions.
+USAGE
+}
+
+escape_single_quotes() {
+  printf '%s' "$1" | sed "s/'/'\\\\''/g"
+}
+
+check_markers() {
+  file="$1"
+  if [ ! -f "$file" ]; then
+    printf '%s\n' "none"
+    return 0
+  fi
+
+  awk -v start="$start_marker" -v end="$end_marker" '
+    $0 == start {
+      starts++
+      if (!first_start) first_start = NR
+    }
+    $0 == end {
+      ends++
+      if (!first_end) first_end = NR
+    }
+    END {
+      if (starts == 0 && ends == 0) {
+        print "none"
+      } else if (starts == 1 && ends == 1 && first_start < first_end) {
+        print "valid"
+      } else {
+        print "invalid"
+      }
+    }
+  ' "$file"
+}
+
+write_block() {
+  escaped_init=$(escape_single_quotes "$init_file")
+  printf '%s\n' "$start_marker"
+  printf "[ -r '%s' ] && source '%s'\n" "$escaped_init" "$escaped_init"
+  printf '%s\n' "$end_marker"
+}
+
+replace_contents() {
+  target="$1"
+  source_file="$2"
+  # Write through redirection to preserve existing permissions and symlinks.
+  cat "$source_file" >"$target"
+}
+
+validate_loader() {
+  if ! command -v zsh >/dev/null 2>&1; then
+    return 0
+  fi
+  zsh -fc "source '$(escape_single_quotes "$init_file")'"
+}
+
+install_zshrc() {
+  if [ ! -r "$init_file" ]; then
+    echo "Error: cannot read $init_file" >&2
+    exit 1
+  fi
+
+  marker_state=$(check_markers "$zshrc")
+  if [ "$marker_state" = "invalid" ]; then
+    echo "Error: found malformed zsh-work markers in $zshrc; refusing to modify it." >&2
+    exit 1
+  fi
+
+  mkdir -p "$(dirname "$zshrc")"
+  tmp_file=$(mktemp)
+
+  if [ "$marker_state" = "valid" ]; then
+    block_file=$(mktemp)
+    write_block >"$block_file"
+    awk -v start="$start_marker" -v end="$end_marker" -v bf="$block_file" '
+      $0 == start {
+        while ((getline line < bf) > 0) {
+          print line
+        }
+        close(bf)
+        in_block = 1
+        next
+      }
+      in_block {
+        if ($0 == end) {
+          in_block = 0
+        }
+        next
+      }
+      { print }
+    ' "$zshrc" >"$tmp_file"
+
+    if cmp -s "$zshrc" "$tmp_file"; then
+      echo "Already installed in $zshrc"
+      validate_loader
+      return 0
+    fi
+
+    replace_contents "$zshrc" "$tmp_file"
+    validate_loader
+    echo "Updated zsh-work block in $zshrc"
+    echo "Reload your shell with: source \"$zshrc\""
+    return 0
+  fi
+
+  if [ -s "$zshrc" ]; then
+    cat "$zshrc" >"$tmp_file"
+    # Ensure the existing file ends with a newline before appending.
+    last_char=$(tail -c 1 "$zshrc" | od -An -t u1 | tr -d ' \n')
+    if [ "$last_char" != "10" ]; then
+      printf '\n' >>"$tmp_file"
+    fi
+    # Add a blank line separator unless the file already ends with one.
+    last_line=$(tail -n 1 "$tmp_file")
+    if [ -n "$last_line" ]; then
+      printf '\n' >>"$tmp_file"
+    fi
+  fi
+
+  write_block >>"$tmp_file"
+  replace_contents "$zshrc" "$tmp_file"
+  validate_loader
+  echo "Installed zsh-work in $zshrc"
+  echo "Reload your shell with: source \"$zshrc\""
+}
+
+uninstall_zshrc() {
+  if [ ! -f "$zshrc" ]; then
+    echo "Not installed ($zshrc does not exist), so nothing was changed."
+    return 0
+  fi
+
+  marker_state=$(check_markers "$zshrc")
+  if [ "$marker_state" = "none" ]; then
+    echo "Not installed in $zshrc, so nothing was changed."
+    return 0
+  fi
+  if [ "$marker_state" = "invalid" ]; then
+    echo "Error: found malformed zsh-work markers in $zshrc; refusing to modify it." >&2
+    exit 1
+  fi
+
+  tmp_file=$(mktemp)
+  awk -v start="$start_marker" -v end="$end_marker" '
+    {
+      lines[NR] = $0
+    }
+    END {
+      in_block = 0
+      out_count = 0
+      for (i = 1; i <= NR; i++) {
+        if (lines[i] == start) {
+          # Drop a single blank separator line immediately preceding the managed block.
+          if (out_count > 0 && out[out_count] == "") {
+            out_count--
+          }
+          in_block = 1
+          continue
+        }
+        if (in_block) {
+          if (lines[i] == end) {
+            in_block = 0
+          }
+          continue
+        }
+        out[++out_count] = lines[i]
+      }
+      for (i = 1; i <= out_count; i++) {
+        print out[i]
+      }
+    }
+  ' "$zshrc" >"$tmp_file"
+
+  replace_contents "$zshrc" "$tmp_file"
+  echo "Removed zsh-work block from $zshrc"
+}
+
+show_status() {
+  marker_state=$(check_markers "$zshrc")
+  echo "Repository: $repo_dir"
+  echo "Zsh config: $zshrc"
+  case "$marker_state" in
+    valid) echo "Status:     installed" ;;
+    none) echo "Status:     not installed" ;;
+    invalid) echo "Status:     malformed markers in $zshrc" ;;
+  esac
+
+  echo "Functions:"
+  found=0
+  for fn_path in "$repo_dir"/functions/*; do
+    [ -f "$fn_path" ] || continue
+    fn_name=$(basename "$fn_path")
+    case "$fn_name" in
+      .* | _* | README*) continue ;;
+    esac
+    echo "  - $fn_name"
+    found=1
+  done
+  if [ "$found" -eq 0 ]; then
+    echo "  (none)"
+  fi
+}
+
+main() {
+  cmd="${1:-install}"
+  case "$cmd" in
+    install) install_zshrc ;;
+    uninstall) uninstall_zshrc ;;
+    status) show_status ;;
+    -h | --help) usage ;;
+    *)
+      usage >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
