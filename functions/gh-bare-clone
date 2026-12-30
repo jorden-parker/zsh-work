@@ -1,0 +1,186 @@
+# Create a bare clone of a GitHub repository, configured for fetching remote branches.
+emulate -L zsh
+setopt local_options extended_glob pipe_fail
+
+local protocol=""
+local host="${GH_HOST:-github.com}"
+local host_explicit=0
+local -a positional=()
+local -a git_args=()
+
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      cat <<'EOF'
+Usage: gh-bare-clone [options] <owner/repo | github-url> [directory] [-- <git-clone-args>...]
+
+Create a bare clone of a GitHub repository and configure remote.origin.fetch
+so remote-tracking branches (origin/*) stay up to date for git fetch and worktrees.
+
+Options:
+  --ssh              Clone over SSH (git@<host>:owner/repo.git)
+  --https            Clone over HTTPS (https://<host>/owner/repo.git)
+  --host <hostname>  GitHub host for owner/repo shorthand (default: $GH_HOST or github.com)
+  -h, --help         Show this help message
+
+Examples:
+  gh-bare-clone owner/repo
+  gh-bare-clone owner/repo custom-dir.git
+  gh-bare-clone --ssh owner/repo
+  gh-bare-clone --host github.company.com org/service
+  gh-bare-clone https://github.com/owner/repo
+  gh-bare-clone owner/repo -- --filter=blob:none
+EOF
+      return 0
+      ;;
+    --ssh)
+      if [[ "$protocol" == "https" ]]; then
+        print -u2 -- "gh-bare-clone: --ssh and --https cannot be used together"
+        return 2
+      fi
+      protocol="ssh"
+      shift
+      ;;
+    --https)
+      if [[ "$protocol" == "ssh" ]]; then
+        print -u2 -- "gh-bare-clone: --ssh and --https cannot be used together"
+        return 2
+      fi
+      protocol="https"
+      shift
+      ;;
+    --host)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "gh-bare-clone: --host requires a hostname"
+        return 2
+      fi
+      host="$2"
+      host_explicit=1
+      shift 2
+      ;;
+    --host=*)
+      host="${1#--host=}"
+      if [[ -z "$host" ]]; then
+        print -u2 -- "gh-bare-clone: --host requires a hostname"
+        return 2
+      fi
+      host_explicit=1
+      shift
+      ;;
+    --)
+      shift
+      git_args=("$@")
+      break
+      ;;
+    -*)
+      print -u2 -- "gh-bare-clone: unknown option: $1"
+      print -u2 -- "Run 'gh-bare-clone --help' for usage."
+      return 2
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if (( ${#positional} < 1 || ${#positional} > 2 )); then
+  print -u2 -- "Usage: gh-bare-clone [options] <owner/repo | github-url> [directory] [-- <git-clone-args>...]"
+  return 2
+fi
+
+if (( ! $+commands[git] )); then
+  print -u2 -- "gh-bare-clone: git is required but was not found in PATH"
+  return 1
+fi
+
+local spec="${positional[1]}"
+local target="${positional[2]:-}"
+local url=""
+local repo_host=""
+local owner=""
+local repo=""
+local matched_scheme=""
+
+# Strip trailing slashes for consistent parsing.
+while [[ "$spec" == */ ]]; do
+  spec="${spec%/}"
+done
+
+if [[ "$spec" =~ '^https?://([^/]+)/([^/]+)/([^/]+)$' ]]; then
+  matched_scheme="https"
+  repo_host="${match[1]}"
+  owner="${match[2]}"
+  repo="${match[3]%.git}"
+elif [[ "$spec" =~ '^ssh://git@([^/:]+)(:[0-9]+)?/([^/]+)/([^/]+)$' ]]; then
+  matched_scheme="ssh"
+  repo_host="${match[1]}"
+  owner="${match[3]}"
+  repo="${match[4]%.git}"
+elif [[ "$spec" =~ '^git@([^:]+):([^/]+)/([^/]+)$' ]]; then
+  matched_scheme="ssh"
+  repo_host="${match[1]}"
+  owner="${match[2]}"
+  repo="${match[3]%.git}"
+elif [[ "$spec" =~ '^([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)$' ]]; then
+  matched_scheme=""
+  repo_host="$host"
+  owner="${match[1]}"
+  repo="${match[2]%.git}"
+else
+  print -u2 -- "gh-bare-clone: invalid GitHub repository: $spec"
+  print -u2 -- "Expected owner/repo or a GitHub HTTPS/SSH URL."
+  return 2
+fi
+
+if [[ -z "$owner" || -z "$repo" || "$owner" == "." || "$owner" == ".." || "$repo" == "." || "$repo" == ".." ]]; then
+  print -u2 -- "gh-bare-clone: invalid GitHub repository: $spec"
+  return 2
+fi
+
+if (( host_explicit )) && [[ -n "$matched_scheme" && "$repo_host" != "$host" ]]; then
+  print -u2 -- "gh-bare-clone: URL host '$repo_host' conflicts with --host '$host'"
+  return 2
+fi
+
+if [[ -z "$protocol" ]]; then
+  if [[ -n "$matched_scheme" ]]; then
+    protocol="$matched_scheme"
+  else
+    if (( $+commands[gh] )); then
+      protocol="$(command gh config get git_protocol --host "$repo_host" 2>/dev/null || command gh config get git_protocol 2>/dev/null || true)"
+    fi
+    if [[ "$protocol" != "ssh" && "$protocol" != "https" ]]; then
+      protocol="https"
+    fi
+  fi
+fi
+
+if [[ "$protocol" == "ssh" ]]; then
+  if [[ "$spec" =~ '^ssh://git@' ]]; then
+    url="${spec%.git}.git"
+  else
+    url="git@${repo_host}:${owner}/${repo}.git"
+  fi
+else
+  url="https://${repo_host}/${owner}/${repo}.git"
+fi
+
+if [[ -z "$target" ]]; then
+  target="${repo}.git"
+fi
+
+if [[ -e "$target" ]]; then
+  print -u2 -- "gh-bare-clone: destination path '$target' already exists"
+  return 1
+fi
+
+command git clone --bare "${git_args[@]}" "$url" "$target" || return $?
+
+# Configure standard remote-tracking fetch refspec unless already set (e.g. --mirror).
+if ! command git -C "$target" config --get remote.origin.fetch >/dev/null 2>&1; then
+  command git -C "$target" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*" || return $?
+  command git -C "$target" fetch --quiet origin || return $?
+fi
+
+print -- "Created bare clone at $target ($url)"

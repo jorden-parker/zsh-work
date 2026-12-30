@@ -1,0 +1,10 @@
+#compdef gh-bare-clone
+
+_arguments \
+  '(-h --help)'{-h,--help}'[Show help message]' \
+  '(--https)--ssh[Clone over SSH]' \
+  '(--ssh)--https[Clone over HTTPS]' \
+  '--host=[GitHub host for owner/repo shorthand]:hostname:_hosts' \
+  '1:repository (owner/repo or URL):' \
+  '2:target directory:_files -/' \
+  '*::git clone options:_normal'
