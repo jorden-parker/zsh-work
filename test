@@ -1,0 +1,347 @@
+#!/bin/sh
+set -eu
+
+repo_dir=$(CDPATH= cd -- "$(dirname "$0")" && pwd -P)
+tmp_root=$(mktemp -d)
+trap 'rm -rf "$tmp_root"' EXIT INT TERM
+
+passed=0
+failed=0
+
+fail() {
+  echo "FAIL: $1" >&2
+  failed=$((failed + 1))
+}
+
+pass() {
+  echo "PASS: $1"
+  passed=$((passed + 1))
+}
+
+assert_eq() {
+  actual="$1"
+  expected="$2"
+  label="$3"
+  if [ "$actual" = "$expected" ]; then
+    pass "$label"
+  else
+    fail "$label (expected: [$expected], got: [$actual])"
+  fi
+}
+
+assert_contains() {
+  haystack="$1"
+  needle="$2"
+  label="$3"
+  case "$haystack" in
+    *"$needle"*) pass "$label" ;;
+    *) fail "$label (missing [$needle] in [$haystack])" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# 1. Installer tests in throwaway HOME / ZDOTDIR
+# ---------------------------------------------------------------------------
+
+test_install_preserves_existing_zshrc() {
+  home_dir="$tmp_root/home1"
+  mkdir -p "$home_dir"
+  cat >"$home_dir/.zshrc" <<'EOF'
+# Existing user config
+export MY_WORK_VAR="keep-me"
+alias ll="ls -la"
+EOF
+  chmod 600 "$home_dir/.zshrc"
+  cp "$home_dir/.zshrc" "$home_dir/.zshrc.orig"
+
+  HOME="$home_dir" ZDOTDIR="" "$repo_dir/install" >/dev/null
+
+  content=$(cat "$home_dir/.zshrc")
+  assert_contains "$content" 'export MY_WORK_VAR="keep-me"' "install preserves existing exports"
+  assert_contains "$content" 'alias ll="ls -la"' "install preserves existing aliases"
+  assert_contains "$content" "# >>> zsh-work >>>" "install adds start marker"
+  assert_contains "$content" "# <<< zsh-work <<<" "install adds end marker"
+
+  perms=$(stat -f '%Lp' "$home_dir/.zshrc" 2>/dev/null || stat -c '%a' "$home_dir/.zshrc")
+  assert_eq "$perms" "600" "install preserves .zshrc permissions"
+
+  # Idempotent second install
+  cp "$home_dir/.zshrc" "$home_dir/.zshrc.after1"
+  out2=$(HOME="$home_dir" ZDOTDIR="" "$repo_dir/install")
+  assert_contains "$out2" "Already installed" "second install reports already installed"
+  if cmp -s "$home_dir/.zshrc.after1" "$home_dir/.zshrc"; then
+    pass "second install does not duplicate block"
+  else
+    fail "second install modified .zshrc"
+  fi
+
+  # Uninstall restores original content byte-for-byte
+  HOME="$home_dir" ZDOTDIR="" "$repo_dir/install" uninstall >/dev/null
+  if cmp -s "$home_dir/.zshrc.orig" "$home_dir/.zshrc"; then
+    pass "uninstall restores original .zshrc byte-for-byte"
+  else
+    fail "uninstall did not restore original .zshrc"
+  fi
+}
+
+test_install_handles_no_trailing_newline_and_symlink() {
+  home_dir="$tmp_root/home2"
+  dot_dir="$tmp_root/dotfiles"
+  mkdir -p "$home_dir" "$dot_dir"
+  printf 'export NO_NEWLINE=1' >"$dot_dir/zshrc"
+  ln -s "$dot_dir/zshrc" "$home_dir/.zshrc"
+
+  HOME="$home_dir" ZDOTDIR="" "$repo_dir/install" >/dev/null
+
+  if [ -L "$home_dir/.zshrc" ]; then
+    pass "install preserves .zshrc symlink"
+  else
+    fail "install replaced symlink with regular file"
+  fi
+
+  line_count=$(grep -c 'export NO_NEWLINE=1' "$home_dir/.zshrc")
+  assert_eq "$line_count" "1" "install preserves line without trailing newline"
+
+  first_line=$(head -n 1 "$home_dir/.zshrc")
+  assert_eq "$first_line" "export NO_NEWLINE=1" "existing content stays cleanly separated from block"
+}
+
+test_install_updates_moved_block_in_place() {
+  zdot_dir="$tmp_root/zdot"
+  mkdir -p "$zdot_dir"
+  cat >"$zdot_dir/.zshrc" <<'EOF'
+export BEFORE=1
+
+# >>> zsh-work >>>
+[ -r '/old/path/init.zsh' ] && source '/old/path/init.zsh'
+# <<< zsh-work <<<
+
+export AFTER=2
+EOF
+
+  ZDOTDIR="$zdot_dir" "$repo_dir/install" >/dev/null
+  content=$(cat "$zdot_dir/.zshrc")
+  assert_contains "$content" "export BEFORE=1" "in-place update keeps content before block"
+  assert_contains "$content" "export AFTER=2" "in-place update keeps content after block"
+  assert_contains "$content" "$repo_dir/init.zsh" "in-place update writes new init.zsh path"
+  if grep -q '/old/path/init.zsh' "$zdot_dir/.zshrc"; then
+    fail "in-place update left stale path behind"
+  else
+    pass "in-place update removed stale path"
+  fi
+}
+
+test_install_refuses_malformed_markers() {
+  zdot_dir="$tmp_root/zdot_bad"
+  mkdir -p "$zdot_dir"
+  cat >"$zdot_dir/.zshrc" <<'EOF'
+export SAFE=1
+# >>> zsh-work >>>
+export STILL_SAFE=2
+EOF
+  cp "$zdot_dir/.zshrc" "$zdot_dir/.zshrc.orig"
+
+  if ZDOTDIR="$zdot_dir" "$repo_dir/install" >/dev/null 2>&1; then
+    fail "install should fail on malformed markers"
+  else
+    pass "install refuses malformed markers"
+  fi
+
+  if cmp -s "$zdot_dir/.zshrc.orig" "$zdot_dir/.zshrc"; then
+    pass "malformed markers leave .zshrc untouched"
+  else
+    fail "malformed markers modified .zshrc"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 2. Loader (init.zsh) non-override and shell hygiene tests
+# ---------------------------------------------------------------------------
+
+test_loader_non_override_and_hygiene() {
+  # Verify init.zsh loads gh-bare-clone, does not leak options or variables,
+  # works under hostile zsh options, and does not override existing functions/aliases.
+  out=$(zsh -fc "
+    setopt NO_FUNCTION_ARGZERO KSH_ARRAYS GLOB_DOTS SH_WORD_SPLIT
+    source '$repo_dir/init.zsh'
+    echo \"loaded=\${+functions[gh-bare-clone]}\"
+    echo \"comp_not_fn=\${+functions[_gh-bare-clone]}\"
+    echo \"ksh=\${options[ksharrays]}\"
+    echo \"leaked_root=\${+root}\"
+  ")
+  assert_contains "$out" "loaded=1" "init.zsh autoloads gh-bare-clone under strict/unusual options"
+  assert_contains "$out" "comp_not_fn=0" "init.zsh skips _* completion files when autoloading functions"
+  assert_contains "$out" "ksh=on" "init.zsh does not alter caller shell options"
+  assert_contains "$out" "leaked_root=0" "init.zsh does not leak local variables"
+
+  # Existing user function must not be overridden
+  fn_out=$(zsh -fc "
+    gh-bare-clone() { echo 'custom-user-fn'; }
+    source '$repo_dir/init.zsh'
+    gh-bare-clone
+  ")
+  assert_eq "$fn_out" "custom-user-fn" "init.zsh does not override existing user function"
+
+  # Existing user alias must not be overridden
+  alias_out=$(zsh -fc "
+    setopt aliases
+    alias gh-bare-clone='echo custom-user-alias'
+    source '$repo_dir/init.zsh'
+    eval gh-bare-clone
+  ")
+  assert_eq "$alias_out" "custom-user-alias" "init.zsh does not override existing user alias"
+
+  # Re-sourcing init.zsh does not duplicate fpath entry
+  fpath_count=$(zsh -fc "
+    source '$repo_dir/init.zsh'
+    source '$repo_dir/init.zsh'
+    count=0
+    for d in \$fpath; do
+      [[ \"\$d\" == '$repo_dir/functions' ]] && (( count++ ))
+    done
+    echo \$count
+  ")
+  assert_eq "$fpath_count" "1" "re-sourcing init.zsh does not duplicate fpath entry"
+}
+
+# ---------------------------------------------------------------------------
+# 3. gh-bare-clone offline end-to-end tests using git url.<base>.insteadOf
+# ---------------------------------------------------------------------------
+
+setup_fake_github_remote() {
+  remotes_dir="$tmp_root/remotes"
+  src_repo="$tmp_root/src-widget"
+  mkdir -p "$remotes_dir/acme" "$remotes_dir/corp" "$src_repo"
+
+  git -C "$src_repo" init -b main >/dev/null 2>&1
+  git -C "$src_repo" config user.name "Test User"
+  git -C "$src_repo" config user.email "test@example.com"
+  echo "hello" >"$src_repo/README.md"
+  git -C "$src_repo" add README.md
+  git -C "$src_repo" commit -m "initial" >/dev/null 2>&1
+
+  git clone --bare "$src_repo" "$remotes_dir/acme/widget.git" >/dev/null 2>&1
+  git clone --bare "$src_repo" "$remotes_dir/corp/service.git" >/dev/null 2>&1
+}
+
+test_gh_bare_clone() {
+  setup_fake_github_remote
+  work_dir="$tmp_root/clones"
+  mkdir -p "$work_dir"
+
+  # Test owner/repo shorthand (HTTPS)
+  (
+    cd "$work_dir"
+    GIT_CONFIG_COUNT=4 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    GIT_CONFIG_KEY_1="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_1="git@github.com:" \
+    GIT_CONFIG_KEY_2="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_2="https://github.company.com/" \
+    GIT_CONFIG_KEY_3="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_3="git@github.company.com:" \
+    zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone --https acme/widget" >/dev/null
+  )
+
+  is_bare=$(git -C "$work_dir/widget.git" rev-parse --is-bare-repository)
+  assert_eq "$is_bare" "true" "owner/repo creates a bare git repository at widget.git"
+
+  origin_url=$(git -C "$work_dir/widget.git" config --get remote.origin.url)
+  assert_eq "$origin_url" "https://github.com/acme/widget.git" "HTTPS shorthand sets expected origin URL"
+
+  fetch_spec=$(git -C "$work_dir/widget.git" config --get remote.origin.fetch)
+  assert_eq "$fetch_spec" "+refs/heads/*:refs/remotes/origin/*" "bare clone configures remote.origin.fetch"
+
+  remote_refs=$(git -C "$work_dir/widget.git" show-ref)
+  assert_contains "$remote_refs" "refs/remotes/origin/main" "bare clone fetches origin/* remote-tracking refs"
+
+  # Verify git worktree works seamlessly from the bare clone
+  git -C "$work_dir/widget.git" worktree add "$work_dir/widget-main" main >/dev/null 2>&1
+  if [ -f "$work_dir/widget-main/README.md" ]; then
+    pass "git worktree add succeeds from bare clone"
+  else
+    fail "git worktree add failed from bare clone"
+  fi
+
+  # Test --ssh with custom target directory
+  (
+    cd "$work_dir"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="git@github.com:" \
+    zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone --ssh acme/widget custom-ssh.git" >/dev/null
+  )
+  ssh_url=$(git -C "$work_dir/custom-ssh.git" config --get remote.origin.url)
+  assert_eq "$ssh_url" "git@github.com:acme/widget.git" "--ssh builds SSH URL and respects custom target dir"
+
+  # Test --host for GitHub Enterprise
+  (
+    cd "$work_dir"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.company.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone --https --host github.company.com corp/service" >/dev/null
+  )
+  ghe_url=$(git -C "$work_dir/service.git" config --get remote.origin.url)
+  assert_eq "$ghe_url" "https://github.company.com/corp/service.git" "--host supports GitHub Enterprise"
+
+  # Test full HTTPS URL with trailing slashes
+  (
+    cd "$work_dir"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone https://github.com/acme/widget/// from-url.git" >/dev/null
+  )
+  url_origin=$(git -C "$work_dir/from-url.git" config --get remote.origin.url)
+  assert_eq "$url_origin" "https://github.com/acme/widget.git" "full HTTPS URL strips trailing slashes and clones"
+
+  # Test full SSH URL and extra git clone args after --
+  (
+    cd "$work_dir"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="git@github.com:" \
+    zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone git@github.com:acme/widget.git from-ssh-url.git -- --quiet" >/dev/null
+  )
+  ssh_url_origin=$(git -C "$work_dir/from-ssh-url.git" config --get remote.origin.url)
+  assert_eq "$ssh_url_origin" "git@github.com:acme/widget.git" "full SSH URL and extra -- git clone args work"
+
+  # Test install status output
+  status_out=$(ZDOTDIR="$tmp_root/zdot" "$repo_dir/install" status)
+  assert_contains "$status_out" "Status:     installed" "install status reports installed"
+  assert_contains "$status_out" "- gh-bare-clone" "install status lists gh-bare-clone"
+
+  # Test refusing to overwrite an existing destination
+  if (
+    cd "$work_dir"
+    zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone --https acme/widget widget.git" >/dev/null 2>&1
+  ); then
+    fail "gh-bare-clone should fail when destination already exists"
+  else
+    pass "gh-bare-clone fails cleanly when destination exists"
+  fi
+
+  # Test invalid arguments return non-zero without killing shell
+  if zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone not-a-repo" >/dev/null 2>&1; then
+    fail "gh-bare-clone should reject invalid repo spec"
+  else
+    pass "gh-bare-clone rejects invalid repo spec"
+  fi
+
+  # Test --help
+  help_out=$(zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone --help")
+  assert_contains "$help_out" "Usage: gh-bare-clone" "--help prints usage"
+}
+
+test_install_preserves_existing_zshrc
+test_install_handles_no_trailing_newline_and_symlink
+test_install_updates_moved_block_in_place
+test_install_refuses_malformed_markers
+test_loader_non_override_and_hygiene
+test_gh_bare_clone
+
+echo ""
+echo "Results: $passed passed, $failed failed"
+[ "$failed" -eq 0 ]
