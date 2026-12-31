@@ -8,7 +8,7 @@ fi
   local _zw_psubst=0
   [[ -o prompt_subst ]] && _zw_psubst=1
   emulate -L zsh
-  setopt extended_glob null_glob
+  setopt extended_glob null_glob no_local_traps
 
   local script_path="${(%):-%x}"
   local root="${script_path:A:h}"

@@ -1,0 +1,847 @@
+# Bootstrap a git worktree by copying local config files and installing dependencies.
+emulate -L zsh
+setopt local_options extended_glob pipe_fail
+
+local from_arg=""
+local from_explicit=0
+local dry_run=0
+local no_install=0
+local force=0
+local init_config=0
+local repo_arg=""
+local -a positional=()
+
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      cat <<'EOF'
+Usage: wt-bootstrap [options] [target]
+
+Bootstrap a git worktree by copying gitignored local-config files from a source
+worktree (by default the default branch's worktree), applying any repo-local
+rules in <git-common-dir>/info/wt-bootstrap, running dependency installation,
+and executing optional post-bootstrap commands.
+
+If [target] is omitted, bootstraps the current worktree (or the worktree at
+-C/--repo). Non-destructive by default: existing files in the target are skipped
+unless -f/--force is passed, and tracked files are never overwritten.
+
+Options:
+  --from <worktree>  Source worktree to copy local-config files from
+  -n, --dry-run      Preview copy, link, install, and post actions without modifying disk
+  --no-install       Skip automatic dependency installation and @install commands
+  -f, --force        Overwrite existing destination files/symlinks in target
+  --init-config      Create a commented template manifest at <git-common-dir>/info/wt-bootstrap
+  -C, --repo <path>  Run against the repository at <path>
+  -h, --help         Show this help message
+
+Manifest (<git-common-dir>/info/wt-bootstrap):
+  @from <worktree>   Default source worktree (overridden by --from)
+  @install off|none  Disable automatic dependency installation
+  @install <cmd>     Custom install command (skipped by --no-install)
+  @post <cmd>        Post-bootstrap shell command (runs even with --no-install)
+  @link <relpath>    Symlink <relpath> from source into target instead of copying
+  !<pattern>         Exclude pattern (overrides defaults and extra includes)
+  <pattern>          Extra relative path or zsh glob pattern to copy from source
+
+Examples:
+  wt-bootstrap
+  wt-bootstrap feat/login
+  wt-bootstrap --from main feat/login
+  wt-bootstrap --dry-run feat/login
+  wt-bootstrap --no-install -f feat/login
+  wt-bootstrap --init-config
+  wt-bootstrap --repo widget.git feat/login
+EOF
+      return 0
+      ;;
+    -[nf](#c2,))
+      local chars="${1#-}"
+      shift
+      local -a expanded=()
+      local idx
+      for (( idx = 1; idx <= ${#chars}; idx++ )); do
+        expanded+=("-${chars[idx]}")
+      done
+      set -- "${expanded[@]}" "$@"
+      ;;
+    --from)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "wt-bootstrap: --from requires a worktree target"
+        return 2
+      fi
+      from_arg="$2"
+      from_explicit=1
+      shift 2
+      ;;
+    --from=*)
+      from_arg="${1#--from=}"
+      if [[ -z "$from_arg" ]]; then
+        print -u2 -- "wt-bootstrap: --from requires a worktree target"
+        return 2
+      fi
+      from_explicit=1
+      shift
+      ;;
+    -n|--dry-run)
+      dry_run=1
+      shift
+      ;;
+    --no-install)
+      no_install=1
+      shift
+      ;;
+    -f|--force)
+      force=1
+      shift
+      ;;
+    --init-config)
+      init_config=1
+      shift
+      ;;
+    -C|--repo)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "wt-bootstrap: $1 requires a repository path"
+        return 2
+      fi
+      repo_arg="$2"
+      shift 2
+      ;;
+    --repo=*)
+      repo_arg="${1#--repo=}"
+      if [[ -z "$repo_arg" ]]; then
+        print -u2 -- "wt-bootstrap: --repo requires a repository path"
+        return 2
+      fi
+      shift
+      ;;
+    --)
+      shift
+      positional+=("$@")
+      break
+      ;;
+    -*)
+      print -u2 -- "wt-bootstrap: unknown option: $1"
+      print -u2 -- "Run 'wt-bootstrap --help' for usage."
+      return 2
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if (( init_config && (${#positional} > 0 || from_explicit || no_install || force) )); then
+  print -u2 -- "wt-bootstrap: --init-config cannot be combined with a worktree target, --from, --no-install, or -f/--force"
+  return 2
+fi
+
+if (( ${#positional} > 1 )); then
+  print -u2 -- "Usage: wt-bootstrap [options] [target]"
+  return 2
+fi
+
+if (( ! $+commands[git] )); then
+  print -u2 -- "wt-bootstrap: git is required but was not found in PATH"
+  return 1
+fi
+
+(( $+functions[_wt-common] )) || autoload -Uz _wt-common
+
+local wt_common_dir="" wt_root_dir="" wt_is_bare=0 wt_base_dir="" wt_prefix=""
+if ! _wt-common resolve-repo "$repo_arg"; then
+  if [[ -n "$repo_arg" ]]; then
+    print -ru2 -- "wt-bootstrap: not a git repository: $repo_arg"
+  else
+    print -u2 -- "wt-bootstrap: not inside a git repository (use -C/--repo <path> to specify one)"
+  fi
+  return 1
+fi
+
+local manifest_path="${wt_common_dir}/info/wt-bootstrap"
+
+if (( init_config )); then
+  if [[ -e "$manifest_path" || -L "$manifest_path" ]]; then
+    print -r -- "Bootstrap config already exists: $manifest_path"
+    return 0
+  fi
+  if (( dry_run )); then
+    print -r -- "Would create bootstrap config: $manifest_path"
+    return 0
+  fi
+  if ! command mkdir -p -- "${manifest_path:h}"; then
+    print -ru2 -- "wt-bootstrap: failed to create directory: ${manifest_path:h}"
+    return 1
+  fi
+  if ! cat <<'EOF' > "$manifest_path"
+# Repo-local bootstrap manifest for wt-bootstrap (untracked, shared across worktrees).
+#
+# By default, wt-bootstrap discovers and copies common gitignored local-config files
+# (such as .env*, .envrc*, *.local*, local.settings.json, .npmrc, .yarnrc*, .pnpmrc,
+# .bunfig.toml, .pypirc, .netrc, .dev.vars*, docker-compose.override.y*ml,
+# .tool-versions, and .claude/) from the default branch worktree, and runs
+# ecosystem dependency installation when applicable.
+#
+# Heavy dependency/build directories (node_modules, .venv, target, dist, build, etc.)
+# and temporary/log files (.DS_Store, *.log, *.tmp, *.swp, *.swo, *.pid) are always
+# excluded from copying.
+#
+# Directives:
+#   @from <worktree>     Default source worktree (overridden by --from)
+#   @install off         Disable automatic dependency installation (or: @install none)
+#   @install <command>   Run a custom install command instead of auto-detection
+#   @post <command>      Run a post-bootstrap command in the target worktree
+#   @link <relpath>      Symlink <relpath> from source into target instead of copying
+#   !<pattern>           Exclude files/directories matching <pattern>
+#   <pattern>            Extra relative path or zsh glob pattern to copy from source
+#
+# Examples:
+#   @from main
+#   @install pnpm install --frozen-lockfile
+#   @post direnv allow
+#   @link .claude
+#   secrets/dev.json
+#   config/*.secret.json
+#   !.env.production
+EOF
+  then
+    print -ru2 -- "wt-bootstrap: failed to write bootstrap config: $manifest_path"
+    return 1
+  fi
+  print -r -- "Created bootstrap config: $manifest_path"
+  return 0
+fi
+
+local overall_rc=0
+
+# Parse optional repo-local manifest ($wt_common_dir/info/wt-bootstrap).
+local manifest_from=""
+local manifest_install_mode="auto"
+local manifest_install_cmd=""
+local -a manifest_post_cmds=()
+local -a manifest_links=()
+local -a manifest_includes=()
+local -a manifest_excludes=()
+
+if [[ -r "$manifest_path" ]]; then
+  local raw_line="" line="" val=""
+  local line_no=0
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    (( line_no++ ))
+    line="${raw_line%$'\r'}"
+    line="${line##[[:space:]]#}"
+    line="${line%%[[:space:]]#}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+
+    case "$line" in
+      @from[[:space:]]*)
+        val="${line#@from}"
+        val="${val##[[:space:]]#}"
+        if [[ -z "$val" ]]; then
+          print -ru2 -- "wt-bootstrap: $manifest_path:$line_no: @from requires a worktree target"
+          overall_rc=1
+        else
+          manifest_from="$val"
+        fi
+        ;;
+      @from)
+        print -ru2 -- "wt-bootstrap: $manifest_path:$line_no: @from requires a worktree target"
+        overall_rc=1
+        ;;
+      @install[[:space:]]*)
+        val="${line#@install}"
+        val="${val##[[:space:]]#}"
+        if [[ "$val" == "off" || "$val" == "none" ]]; then
+          manifest_install_mode="off"
+          manifest_install_cmd=""
+        elif [[ -n "$val" ]]; then
+          manifest_install_mode="custom"
+          manifest_install_cmd="$val"
+        fi
+        ;;
+      @install)
+        print -ru2 -- "wt-bootstrap: $manifest_path:$line_no: @install requires a command, 'off', or 'none'"
+        overall_rc=1
+        ;;
+      @post[[:space:]]*)
+        val="${line#@post}"
+        val="${val##[[:space:]]#}"
+        if [[ -n "$val" ]]; then
+          manifest_post_cmds+=("$val")
+        fi
+        ;;
+      @post)
+        print -ru2 -- "wt-bootstrap: $manifest_path:$line_no: @post requires a command"
+        overall_rc=1
+        ;;
+      @link[[:space:]]*)
+        val="${line#@link}"
+        val="${val##[[:space:]]#}"
+        while [[ "$val" == ./* ]]; do
+          val="${val#./}"
+        done
+        [[ "$val" != "/" ]] && val="${val%%/##}"
+        if [[ -z "$val" || "$val" == "." || "$val" == /* || "$val" == ".." || "$val" == ../* || "$val" == */.. || "$val" == */../* ]]; then
+          print -ru2 -- "wt-bootstrap: $manifest_path:$line_no: rejecting unsafe @link path: ${line#@link}"
+          overall_rc=1
+        else
+          manifest_links+=("$val")
+        fi
+        ;;
+      @link)
+        print -ru2 -- "wt-bootstrap: $manifest_path:$line_no: @link requires a relative path"
+        overall_rc=1
+        ;;
+      @*)
+        print -ru2 -- "wt-bootstrap: $manifest_path:$line_no: unknown directive: $line"
+        overall_rc=1
+        ;;
+      !*)
+        val="${line#!}"
+        while [[ "$val" == ./* ]]; do
+          val="${val#./}"
+        done
+        val="${val%%/##}"
+        [[ -n "$val" ]] && manifest_excludes+=("$val")
+        ;;
+      *)
+        val="$line"
+        while [[ "$val" == ./* ]]; do
+          val="${val#./}"
+        done
+        [[ "$val" != "/" ]] && val="${val%%/##}"
+        if [[ -z "$val" || "$val" == "." || "$val" == /* || "$val" == ".." || "$val" == ../* || "$val" == */.. || "$val" == */../* ]]; then
+          print -ru2 -- "wt-bootstrap: $manifest_path:$line_no: rejecting unsafe pattern: $line"
+          overall_rc=1
+        else
+          manifest_includes+=("$val")
+        fi
+        ;;
+    esac
+  done < "$manifest_path"
+fi
+
+local -a wt_paths=() wt_heads=() wt_branches=() wt_bare=() wt_detached=() wt_locked=() wt_prunable=()
+_wt-common list-worktrees "$wt_common_dir"
+
+local target_path=""
+local source_path=""
+local REPLY=""
+local wt_match_index=0
+local -a wt_ambiguous=()
+local rc=0
+local i idx
+
+# Resolve target worktree.
+if (( ${#positional} == 1 )); then
+  rc=0
+  _wt-common resolve-worktree "${positional[1]}" 1 || rc=$?
+  if (( rc == 2 )); then
+    print -ru2 -- "wt-bootstrap: ambiguous worktree target '${positional[1]}'; matches:"
+    for idx in "${wt_ambiguous[@]}"; do
+      print -ru2 -- "  ${wt_paths[idx]}"
+    done
+    return 2
+  elif (( rc != 0 )); then
+    print -ru2 -- "wt-bootstrap: worktree not found: ${positional[1]}"
+    print -u2 -- "Run 'wt-list' to see available worktrees."
+    return 1
+  fi
+
+  if (( wt_bare[wt_match_index] )); then
+    print -ru2 -- "wt-bootstrap: cannot bootstrap bare repository: ${wt_paths[wt_match_index]}"
+    return 1
+  fi
+  target_path="${wt_paths[wt_match_index]}"
+else
+  local toplevel=""
+  if [[ -n "$repo_arg" ]]; then
+    toplevel="$(command git -C "$repo_arg" rev-parse --show-toplevel 2>/dev/null || true)"
+  else
+    toplevel="$(command git rev-parse --show-toplevel 2>/dev/null || true)"
+  fi
+
+  if [[ -z "$toplevel" ]]; then
+    print -u2 -- "wt-bootstrap: not inside a worktree; specify a [target] worktree (run 'wt-list' to see available worktrees)"
+    return 1
+  fi
+  target_path="${toplevel:A}"
+fi
+
+if [[ ! -d "$target_path" ]]; then
+  print -ru2 -- "wt-bootstrap: worktree directory does not exist: $target_path (run 'wt-prune' to clean up)"
+  return 1
+fi
+
+# Resolve source worktree.
+if (( from_explicit )); then
+  rc=0
+  wt_match_index=0
+  wt_ambiguous=()
+  REPLY=""
+  _wt-common resolve-worktree "$from_arg" 1 || rc=$?
+  if (( rc == 2 )); then
+    print -ru2 -- "wt-bootstrap: ambiguous source worktree '$from_arg'; matches:"
+    for idx in "${wt_ambiguous[@]}"; do
+      print -ru2 -- "  ${wt_paths[idx]}"
+    done
+    return 2
+  elif (( rc != 0 )); then
+    print -ru2 -- "wt-bootstrap: source worktree not found: $from_arg"
+    print -u2 -- "Run 'wt-list' to see available worktrees."
+    return 1
+  fi
+
+  if (( wt_bare[wt_match_index] )); then
+    print -ru2 -- "wt-bootstrap: cannot use bare repository as source: ${wt_paths[wt_match_index]}"
+    return 1
+  fi
+  source_path="${wt_paths[wt_match_index]}"
+elif [[ -n "$manifest_from" ]]; then
+  rc=0
+  wt_match_index=0
+  wt_ambiguous=()
+  REPLY=""
+  _wt-common resolve-worktree "$manifest_from" 1 || rc=$?
+  if (( rc == 2 )); then
+    print -ru2 -- "wt-bootstrap: ambiguous @from worktree '$manifest_from' (from $manifest_path); matches:"
+    for idx in "${wt_ambiguous[@]}"; do
+      print -ru2 -- "  ${wt_paths[idx]}"
+    done
+    return 1
+  elif (( rc != 0 )); then
+    print -ru2 -- "wt-bootstrap: @from worktree not found: $manifest_from (from $manifest_path)"
+    return 1
+  fi
+
+  if (( wt_bare[wt_match_index] )); then
+    print -ru2 -- "wt-bootstrap: @from cannot reference bare repository: ${wt_paths[wt_match_index]} (from $manifest_path)"
+    return 1
+  fi
+  source_path="${wt_paths[wt_match_index]}"
+else
+  local wt_default_ref="" wt_default_branch=""
+  _wt-common default-branch "$wt_common_dir" origin || true
+
+  if [[ -n "$wt_default_branch" ]]; then
+    for (( i = 1; i <= ${#wt_paths}; i++ )); do
+      if (( ! wt_bare[i] )) && [[ "${wt_branches[i]}" == "$wt_default_branch" ]]; then
+        source_path="${wt_paths[i]}"
+        break
+      fi
+    done
+  fi
+
+  if [[ -z "$source_path" ]] && (( ! wt_is_bare && ${#wt_paths} >= 1 && ! wt_bare[1] )); then
+    source_path="${wt_paths[1]}"
+  fi
+
+  if [[ -z "$source_path" ]]; then
+    print -ru2 -- "wt-bootstrap: default branch worktree ('${wt_default_branch:-main}') not found (create it or pass --from <worktree>)"
+    return 1
+  fi
+fi
+
+if [[ ! -d "$source_path" ]]; then
+  print -ru2 -- "wt-bootstrap: source worktree directory does not exist: $source_path (run 'wt-prune' to clean up)"
+  return 1
+fi
+
+# Discover, copy, and link local-config files when source and target differ.
+if [[ "$source_path" == "$target_path" ]]; then
+  if (( from_explicit )); then
+    print -r -- "Source and target are the same worktree ($target_path); skipping file copy/link"
+  fi
+else
+  local -a discovered_paths=()
+  local ignored_entry="" clean_rel="" base="" pat=""
+  local matched=0
+
+  while IFS= read -r -d '' ignored_entry; do
+    [[ -z "$ignored_entry" ]] && continue
+    clean_rel="${ignored_entry%%/##}"
+    [[ -z "$clean_rel" ]] && continue
+    base="${clean_rel:t}"
+    matched=0
+
+    case "$base" in
+      .env|.env.*|\
+      .envrc|.envrc.*|\
+      *.local|*.local.*|\
+      local.settings.json|\
+      .npmrc|.yarnrc|.yarnrc.yml|.pnpmrc|.bunfig.toml|.pypirc|.netrc|\
+      .dev.vars|.dev.vars.*|\
+      docker-compose.override.yml|docker-compose.override.yaml|\
+      .tool-versions)
+        matched=1
+        ;;
+    esac
+
+    if (( ! matched )); then
+      case "$clean_rel" in
+        .claude|.claude/*|*/.claude|*/.claude/*)
+          matched=1
+          ;;
+      esac
+    fi
+
+    if (( ! matched && ${#manifest_includes} > 0 )); then
+      for pat in "${manifest_includes[@]}"; do
+        if [[ "$pat" == */* ]]; then
+          if [[ "$clean_rel" == ${~pat} || "$clean_rel" == ${~pat}/* ]]; then
+            matched=1
+            break
+          fi
+        else
+          if [[ "$base" == ${~pat} || "$clean_rel" == ${~pat} || "$clean_rel" == ${~pat}/* ]]; then
+            matched=1
+            break
+          fi
+        fi
+      done
+    fi
+
+    (( matched )) && discovered_paths+=("$clean_rel")
+  done < <(command git -C "$source_path" ls-files --others --ignored --exclude-standard --directory --no-empty-directory -z 2>/dev/null)
+
+  # Also resolve extra include patterns directly under $source_path so explicit
+  # manifest paths inside collapsed gitignored directories are discovered.
+  local -a direct_hits=()
+  local hit="" hit_rel=""
+  for pat in "${manifest_includes[@]}"; do
+    direct_hits=("$source_path"/${~pat}(ND))
+    for hit in "${direct_hits[@]}"; do
+      [[ -e "$hit" || -L "$hit" ]] || continue
+      hit_rel="${hit#"$source_path/"}"
+      hit_rel="${hit_rel%%/##}"
+      [[ -n "$hit_rel" ]] && discovered_paths+=("$hit_rel")
+    done
+  done
+
+  # Traverse discovered paths/directories with pruning for denylist, !excludes, and @link targets.
+  local -a queue=("${discovered_paths[@]}")
+  local -A visited_dirs=()
+  local -A seen_candidates=()
+  local -a candidates=()
+  local cur_rel="" seg="" ex="" link_rel="" cur_src="" child="" child_rel=""
+  local -a children=()
+  local denied=0 excluded=0 link_covered=0
+
+  while (( ${#queue} > 0 )); do
+    cur_rel="${queue[1]}"
+    shift queue
+
+    while [[ "$cur_rel" == ./* ]]; do
+      cur_rel="${cur_rel#./}"
+    done
+    cur_rel="${cur_rel%%/##}"
+    [[ -z "$cur_rel" || "$cur_rel" == "." ]] && continue
+
+    if [[ "$cur_rel" == /* || "$cur_rel" == ".." || "$cur_rel" == ../* || "$cur_rel" == */.. || "$cur_rel" == */../* ]]; then
+      print -ru2 -- "wt-bootstrap: rejecting unsafe path: $cur_rel"
+      overall_rc=1
+      continue
+    fi
+
+    # Hard safety denylist.
+    denied=0
+    for seg in "${(@s:/:)cur_rel}"; do
+      case "$seg" in
+        .git|node_modules|.venv|venv|target|dist|build|.next|.nuxt|.turbo|.svelte-kit|.output|__pycache__|.pytest_cache|.mypy_cache|.ruff_cache|.gradle|.cache|vendor|Pods|DerivedData|.terraform)
+          denied=1
+          break
+          ;;
+      esac
+    done
+    if (( ! denied )); then
+      case "${cur_rel:t}" in
+        .DS_Store|*.log|*.tmp|*.swp|*.swo|*.pid)
+          denied=1
+          ;;
+      esac
+    fi
+    (( denied )) && continue
+
+    # Manifest !exclude patterns.
+    excluded=0
+    for ex in "${manifest_excludes[@]}"; do
+      if [[ "$ex" == */* ]]; then
+        if [[ "$cur_rel" == ${~ex} || "$cur_rel" == ${~ex}/* ]]; then
+          excluded=1
+          break
+        fi
+      else
+        for seg in "${(@s:/:)cur_rel}"; do
+          if [[ "$seg" == ${~ex} ]]; then
+            excluded=1
+            break
+          fi
+        done
+        (( excluded )) && break
+      fi
+    done
+    (( excluded )) && continue
+
+    # Skip copying anything managed by @link so it is symlinked instead of copied.
+    link_covered=0
+    for link_rel in "${manifest_links[@]}"; do
+      if [[ "$cur_rel" == "$link_rel" || "$cur_rel" == "${link_rel}"/* ]]; then
+        link_covered=1
+        break
+      fi
+    done
+    (( link_covered )) && continue
+
+    cur_src="${source_path}/${cur_rel}"
+    if [[ -L "$cur_src" || -f "$cur_src" ]]; then
+      if [[ -z "${seen_candidates[$cur_rel]:-}" ]]; then
+        seen_candidates[$cur_rel]=1
+        candidates+=("$cur_rel")
+      fi
+    elif [[ -d "$cur_src" ]]; then
+      if [[ -z "${visited_dirs[$cur_rel]:-}" ]]; then
+        visited_dirs[$cur_rel]=1
+        children=("$cur_src"/*(ND))
+        for child in "${children[@]}"; do
+          child_rel="${child#"$source_path/"}"
+          queue+=("$child_rel")
+        done
+      fi
+    fi
+  done
+
+  # Copy candidate files and symlinks safely.
+  local rel="" src="" dst=""
+  local dst_exists=0
+  for rel in "${candidates[@]}"; do
+    if [[ -z "$rel" || "$rel" == /* || "$rel" == ".." || "$rel" == ../* || "$rel" == */.. || "$rel" == */../* ]]; then
+      print -ru2 -- "wt-bootstrap: rejecting unsafe path: $rel"
+      overall_rc=1
+      continue
+    fi
+
+    src="${source_path}/${rel}"
+    dst="${target_path}/${rel}"
+
+    [[ -L "$src" || -f "$src" ]] || continue
+
+    # Never overwrite a file tracked by git in the target worktree.
+    if command git -C "$target_path" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1; then
+      continue
+    fi
+
+    dst_exists=0
+    [[ -e "$dst" || -L "$dst" ]] && dst_exists=1
+
+    if (( dst_exists )) && [[ -d "$dst" && ! -L "$dst" ]]; then
+      if (( ! force )); then
+        print -r -- "Skipped existing: $rel"
+      else
+        print -ru2 -- "wt-bootstrap: refusing to overwrite directory with file: $rel"
+        overall_rc=1
+      fi
+      continue
+    fi
+
+    if (( dst_exists && ! force )); then
+      print -r -- "Skipped existing: $rel"
+      continue
+    fi
+
+    if (( dry_run )); then
+      if (( dst_exists )); then
+        print -r -- "Would overwrite: $rel"
+      else
+        print -r -- "Would copy: $rel"
+      fi
+      continue
+    fi
+
+    if ! command mkdir -p -- "${dst:h}"; then
+      print -ru2 -- "wt-bootstrap: failed to create directory: ${dst:h}"
+      overall_rc=1
+      continue
+    fi
+
+    if (( force )) && [[ -L "$dst" || ( -f "$dst" && ! -d "$dst" ) ]]; then
+      if ! command rm -f -- "$dst"; then
+        print -ru2 -- "wt-bootstrap: failed to remove existing file: $rel"
+        overall_rc=1
+        continue
+      fi
+    fi
+
+    if [[ -L "$src" ]]; then
+      if command cp -P -- "$src" "$dst"; then
+        print -r -- "Copied: $rel"
+      else
+        print -ru2 -- "wt-bootstrap: failed to copy symlink: $rel"
+        overall_rc=1
+      fi
+    else
+      if command cp -p -- "$src" "$dst"; then
+        print -r -- "Copied: $rel"
+      else
+        print -ru2 -- "wt-bootstrap: failed to copy: $rel"
+        overall_rc=1
+      fi
+    fi
+  done
+
+  # Process @link directives safely.
+  local -A seen_links=()
+  for rel in "${manifest_links[@]}"; do
+    [[ -n "${seen_links[$rel]:-}" ]] && continue
+    seen_links[$rel]=1
+
+    if [[ -z "$rel" || "$rel" == "." || "$rel" == /* || "$rel" == ".." || "$rel" == ../* || "$rel" == */.. || "$rel" == */../* ]]; then
+      print -ru2 -- "wt-bootstrap: rejecting unsafe @link path: $rel"
+      overall_rc=1
+      continue
+    fi
+
+    if [[ "$rel" == ".git" || "$rel" == .git/* || "$rel" == */.git || "$rel" == */.git/* ]]; then
+      print -ru2 -- "wt-bootstrap: refusing to link .git path: $rel"
+      overall_rc=1
+      continue
+    fi
+
+    src="${source_path}/${rel}"
+    dst="${target_path}/${rel}"
+
+    if [[ ! -e "$src" && ! -L "$src" ]]; then
+      print -ru2 -- "wt-bootstrap: skipping @link '$rel': not found in source ($source_path)"
+      continue
+    fi
+
+    if command git -C "$target_path" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1; then
+      print -ru2 -- "wt-bootstrap: refusing to link tracked path: $rel"
+      overall_rc=1
+      continue
+    fi
+
+    dst_exists=0
+    [[ -e "$dst" || -L "$dst" ]] && dst_exists=1
+
+    if (( dst_exists )) && [[ -d "$dst" && ! -L "$dst" ]]; then
+      if (( ! force )); then
+        print -r -- "Skipped existing: $rel"
+      else
+        print -ru2 -- "wt-bootstrap: refusing to overwrite directory with symlink: $rel"
+        overall_rc=1
+      fi
+      continue
+    fi
+
+    if (( dst_exists && ! force )); then
+      print -r -- "Skipped existing: $rel"
+      continue
+    fi
+
+    if (( dry_run )); then
+      print -r -- "Would link: $rel -> $src"
+      continue
+    fi
+
+    if ! command mkdir -p -- "${dst:h}"; then
+      print -ru2 -- "wt-bootstrap: failed to create directory: ${dst:h}"
+      overall_rc=1
+      continue
+    fi
+
+    if (( force )) && [[ -L "$dst" || ( -f "$dst" && ! -d "$dst" ) ]]; then
+      if ! command rm -f -- "$dst"; then
+        print -ru2 -- "wt-bootstrap: failed to remove existing path before linking: $rel"
+        overall_rc=1
+        continue
+      fi
+    fi
+
+    if command ln -s -- "$src" "$dst"; then
+      print -r -- "Linked: $rel -> $src"
+    else
+      print -ru2 -- "wt-bootstrap: failed to link: $rel -> $src"
+      overall_rc=1
+    fi
+  done
+fi
+
+# Dependency installation step.
+if (( ! no_install )); then
+  if [[ "$manifest_install_mode" == "off" ]]; then
+    :
+  elif [[ "$manifest_install_mode" == "custom" ]]; then
+    if (( dry_run )); then
+      print -r -- "Would run install: $manifest_install_cmd"
+    else
+      print -r -- "Running install: $manifest_install_cmd"
+      if ! ( builtin cd -- "$target_path" && command zsh -c "$manifest_install_cmd" ); then
+        print -ru2 -- "wt-bootstrap: install command failed: $manifest_install_cmd"
+        overall_rc=1
+      fi
+    fi
+  else
+    local -a detected_cmds=()
+
+    # Node/JS
+    if [[ -f "$target_path/package.json" && ! -d "$target_path/node_modules" ]]; then
+      if [[ -f "$target_path/bun.lock" || -f "$target_path/bun.lockb" ]]; then
+        (( $+commands[bun] )) && detected_cmds+=("bun install")
+      elif [[ -f "$target_path/pnpm-lock.yaml" ]]; then
+        (( $+commands[pnpm] )) && detected_cmds+=("pnpm install")
+      elif [[ -f "$target_path/yarn.lock" ]]; then
+        (( $+commands[yarn] )) && detected_cmds+=("yarn install")
+      elif [[ -f "$target_path/package-lock.json" ]]; then
+        (( $+commands[npm] )) && detected_cmds+=("npm ci")
+      elif (( $+commands[npm] )); then
+        detected_cmds+=("npm install")
+      fi
+    fi
+
+    # Python
+    if [[ ! -d "$target_path/.venv" ]]; then
+      if [[ -f "$target_path/uv.lock" ]]; then
+        (( $+commands[uv] )) && detected_cmds+=("uv sync")
+      elif [[ -f "$target_path/poetry.lock" ]]; then
+        (( $+commands[poetry] )) && detected_cmds+=("poetry install")
+      fi
+    fi
+
+    # Ruby
+    if [[ -f "$target_path/Gemfile.lock" && -f "$target_path/Gemfile" ]]; then
+      (( $+commands[bundle] )) && detected_cmds+=("bundle install")
+    fi
+
+    local entry=""
+    local -a cmd=()
+    for entry in "${detected_cmds[@]}"; do
+      cmd=(${=entry})
+      if (( dry_run )); then
+        print -r -- "Would run install: ${(j: :)cmd}"
+      else
+        print -r -- "Running ${(j: :)cmd}..."
+        if ! ( builtin cd -- "$target_path" && command "${cmd[@]}" ); then
+          print -ru2 -- "wt-bootstrap: install command failed: ${(j: :)cmd}"
+          overall_rc=1
+        fi
+      fi
+    done
+  fi
+fi
+
+# Optional @post commands (run even with --no-install; skipped under --dry-run).
+local post_cmd=""
+for post_cmd in "${manifest_post_cmds[@]}"; do
+  if (( dry_run )); then
+    print -r -- "Would run post-bootstrap: $post_cmd"
+  else
+    print -r -- "Running post-bootstrap: $post_cmd"
+    if ! ( builtin cd -- "$target_path" && command zsh -c "$post_cmd" ); then
+      print -ru2 -- "wt-bootstrap: post-bootstrap command failed: $post_cmd"
+      overall_rc=1
+    fi
+  fi
+done
+
+return $overall_rc

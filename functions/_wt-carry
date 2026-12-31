@@ -1,0 +1,178 @@
+#compdef wt-carry
+
+(( $+functions[_wt-complete] )) || autoload -Uz _wt-complete
+
+local curcontext="$curcontext" state line
+typeset -A opt_args
+
+local dash_idx=${words[(i)--]}
+if (( dash_idx < CURRENT )); then
+  local src_arg=""
+  local idx
+  for (( idx = 2; idx < dash_idx; idx++ )); do
+    case "${words[idx]}" in
+      -C|--repo)
+        (( idx++ ))
+        ;;
+      --repo=*|-n|--dry-run|-h|--help)
+        ;;
+      -*)
+        ;;
+      *)
+        src_arg="${(Q)words[idx]}"
+        break
+        ;;
+    esac
+  done
+
+  if [[ "$src_arg" == "~" ]]; then
+    src_arg="$HOME"
+  elif [[ "$src_arg" == "~/"* ]]; then
+    src_arg="${HOME}/${src_arg#\~/}"
+  fi
+
+  local src_path=""
+  local REPLY=""
+  if [[ -n "$src_arg" ]] && _wt-complete repo-dir; then
+    local git_dir="$REPLY"
+    local src_abs="${src_arg:A}"
+    local -a wt_paths=() wt_branches=()
+    local cur_path="" cur_branch="" cur_bare=0
+    local wt_line=""
+
+    while IFS= read -r -d '' wt_line; do
+      if [[ -z "$wt_line" ]]; then
+        if [[ -n "$cur_path" && $cur_bare -eq 0 ]]; then
+          wt_paths+=("${cur_path:A}")
+          wt_branches+=("$cur_branch")
+        fi
+        cur_path="" cur_branch="" cur_bare=0
+        continue
+      fi
+      case "$wt_line" in
+        worktree\ *)          cur_path="${wt_line#worktree }" ;;
+        branch\ refs/heads/*) cur_branch="${wt_line#branch refs/heads/}" ;;
+        branch\ *)            cur_branch="${wt_line#branch }" ;;
+        bare)                 cur_bare=1 ;;
+      esac
+    done < <(command git -C "$git_dir" worktree list --porcelain -z 2>/dev/null)
+
+    if [[ -n "$cur_path" && $cur_bare -eq 0 ]]; then
+      wt_paths+=("${cur_path:A}")
+      wt_branches+=("$cur_branch")
+    fi
+
+    local i
+    for (( i = 1; i <= ${#wt_paths}; i++ )); do
+      if [[ "${wt_paths[i]}" == "$src_abs" ]]; then
+        src_path="${wt_paths[i]}"
+        break
+      fi
+    done
+
+    if [[ -z "$src_path" ]]; then
+      for (( i = 1; i <= ${#wt_paths}; i++ )); do
+        if [[ -n "${wt_branches[i]}" && "${wt_branches[i]}" == "$src_arg" ]]; then
+          src_path="${wt_paths[i]}"
+          break
+        fi
+      done
+    fi
+
+    if [[ -z "$src_path" ]]; then
+      for (( i = 1; i <= ${#wt_paths}; i++ )); do
+        if [[ "${wt_paths[i]:t}" == "$src_arg" ]]; then
+          src_path="${wt_paths[i]}"
+          break
+        fi
+      done
+    fi
+
+    if [[ -z "$src_path" ]]; then
+      local prefix=""
+      local gd_name="${git_dir:t}"
+      if [[ "$gd_name" == ".git" ]]; then
+        prefix="${${git_dir:h}:t}-"
+      elif [[ "$gd_name" != ".bare" ]]; then
+        local repo_name="${gd_name%.git}"
+        [[ -z "$repo_name" ]] && repo_name="$gd_name"
+        prefix="${repo_name}-"
+      fi
+      if [[ -n "$prefix" ]]; then
+        for (( i = 1; i <= ${#wt_paths}; i++ )); do
+          if [[ "${wt_paths[i]:t}" == "${prefix}${src_arg}" ]]; then
+            src_path="${wt_paths[i]}"
+            break
+          fi
+        done
+      fi
+    fi
+  fi
+
+  if [[ -n "$src_path" && -d "$src_path" ]]; then
+    local -a dirty_items=()
+    local entry="" orig_path="" xy="" file_path="" desc=""
+    while IFS= read -r -d '' entry; do
+      [[ -z "$entry" ]] && continue
+      xy="${entry[1,2]}"
+      file_path="${entry[4,-1]}"
+      [[ -z "$file_path" ]] && continue
+      orig_path=""
+      if [[ "${xy[1]}" == [RC] || "${xy[2]}" == [RC] ]]; then
+        IFS= read -r -d '' orig_path || true
+      fi
+      case "$xy" in
+        '??') desc="untracked" ;;
+        ' M') desc="modified" ;;
+        'M ') desc="staged" ;;
+        'MM') desc="staged, modified" ;;
+        'A ') desc="added" ;;
+        'AM') desc="added, modified" ;;
+        'AD') desc="added, deleted" ;;
+        ' D') desc="deleted" ;;
+        'D ') desc="staged delete" ;;
+        R*)
+          if [[ -n "$orig_path" ]]; then
+            desc="renamed from $orig_path"
+          else
+            desc="renamed"
+          fi
+          ;;
+        C*)
+          if [[ -n "$orig_path" ]]; then
+            desc="copied from $orig_path"
+          else
+            desc="copied"
+          fi
+          ;;
+        *) desc="${xy// /}" ;;
+      esac
+      dirty_items+=("${file_path//:/\\:}:${desc}")
+      if [[ -n "$orig_path" && "${xy[1]}" == R ]]; then
+        dirty_items+=("${orig_path//:/\\:}:renamed to ${file_path}")
+      fi
+    done < <(command git -C "$src_path" status --porcelain -z --untracked-files=all 2>/dev/null)
+
+    if (( ${#dirty_items} > 0 )); then
+      _describe -t changed-files 'changed file' dirty_items && return 0
+    fi
+    _files -W "$src_path"
+    return
+  fi
+
+  _files
+  return
+fi
+
+_arguments -s -S -C \
+  '(- *)'{-h,--help}'[Show help message]' \
+  '(-n --dry-run)'{-n,--dry-run}'[Preview changes to carry without modifying worktrees]' \
+  '(-C --repo)'{-C,--repo=}'[Run against repository at path]:repository:_files -/' \
+  '1:source worktree:->worktree' \
+  '2:destination worktree:->worktree'
+
+case "$state" in
+  worktree)
+    _wt-complete worktrees
+    ;;
+esac

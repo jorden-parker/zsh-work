@@ -58,7 +58,7 @@ Key features:
 - **Fast & non-blocking**: zero forks outside git repos (~1 ms), single `git --no-optional-locks status --porcelain=v2 --branch` inside repos, mtime-cached pure-zsh kubeconfig parsing, and cached toolchain version detection (skipping slow shims).
 - **Worktree-aware**: shows linked worktree badges & active worktree counts (`◇ wt·3`), bare repository status (`◇ bare · 2 wt`), staged/modified/untracked/conflict counts, stash count, ahead/behind, gone upstream, and in-progress git operations (`REBASE`, `MERGE`, `CHERRY-PICK`, `REVERT`, `BISECT`).
 - **Work context & prod safety**: surfaces SSH `user@host`, root/container badges, exit code + signal name (`✗ 130 INT`), command duration (`>= 2s`), background jobs, Python venv/conda, AWS profile, Kubernetes context/namespace, GCP project, and Node/Go/Rust/Terraform toolchains — highlighting `prod`/`prd`/`production`/`live` environments in bold red.
-- **Responsive & portable**: auto-fits to `$COLUMNS` (dropping low-priority right segments and shortening paths in narrow split panes), supports TrueColor, 256-color, 16-color, and `NO_COLOR`, and works cleanly without Nerd Fonts (`unicode` default, plus `nerd` and `ascii`).
+- **Responsive & portable**: auto-fits to `$COLUMNS` down to ultra-narrow panes and reflows live on terminal zoom/resize (`TRAPWINCH`, chaining any pre-existing handler) using display-width-aware truncation and progressive left/right compaction, supports TrueColor, 256-color, 16-color, and `NO_COLOR`, and works cleanly without Nerd Fonts (`unicode` default, plus `nerd` and `ascii`).
 
 ```zsh
 work-statusline [command] [options]
@@ -135,7 +135,7 @@ All `wt-*` functions work inside a bare clone created by `gh-bare-clone`, inside
 
 Built-in safety guards across all mutating commands:
 
-- Every mutating command (`wt-add`, `wt-remove`, `wt-move`, `wt-prune`, `wt-sync`) supports `-n` / `--dry-run` with zero repository or filesystem mutations.
+- Every mutating command (`wt-add`, `wt-bootstrap`, `wt-carry`, `wt-remove`, `wt-move`, `wt-prune`, `wt-sync`) supports `-n` / `--dry-run` with zero repository or filesystem mutations.
 - Refuses to create or move worktrees inside the bare git directory, overwrite existing paths, or remove/move the bare repository, main worktree, or default branch worktree.
 - Protects uncommitted changes, locked worktrees, and worktrees with an in-progress git operation (rebase, merge, cherry-pick, revert, or bisect).
 - `wt-prune --gone` skips branches with commits not reachable from `--base` (or default branch) unless `--force-unmerged` is explicitly passed, and skips the current worktree unless `--include-current` is passed.
@@ -160,7 +160,7 @@ wt-prune --fetch --gone -d           # clean up merged worktrees whose remote br
 
 #### `wt-add`
 
-Create a git worktree for an existing local branch, a remote-tracking branch, a new branch (`-b`/`-B`), or a detached HEAD (`--detach`). Automatically wires up `origin/<branch>` upstream tracking on bare-cloned branches and enters the new worktree unless `--no-cd` is given.
+Create a git worktree for an existing local branch, a remote-tracking branch, a new branch (`-b`/`-B`), or a detached HEAD (`--detach`). Automatically wires up `origin/<branch>` upstream tracking on bare-cloned branches, runs `wt-bootstrap` to copy local-config files and install dependencies (exiting 0 with a warning if bootstrap fails), and enters the new worktree unless `--no-cd` is given.
 
 ```zsh
 wt-add [options] <branch> [path] [-- <git-worktree-add-args>...]
@@ -176,7 +176,46 @@ Options:
 - `--fetch` — fetch and prune `origin` before adding the worktree
 - `--track` / `--no-track` — control upstream tracking configuration
 - `--no-cd` — stay in the current directory instead of entering the new worktree
+- `--no-bootstrap` — skip running `wt-bootstrap` after creating the worktree
+- `--no-install` — pass `--no-install` to `wt-bootstrap` (copy local-config files, skip dependency install)
 - `-n`, `--dry-run` — preview the target path and action without making changes
+- `-C`, `--repo <path>` — run against the repository at `<path>`
+- `-h`, `--help` — show usage
+
+#### `wt-bootstrap`
+
+Copy gitignored local-config files (`.env`, `.env.*`, `.envrc`, `*.local`, `*.local.*`, `.npmrc`, `.yarnrc*`, `.pnpmrc`, `.dev.vars*`, `.claude/`, etc.) from the default branch's worktree (or `--from <worktree>`) into `[target]` (defaults to the current worktree), and optionally install dependencies (`bun`, `pnpm`, `yarn`, `npm`, `uv`, `poetry`, `bundle`). Existing files in the target are preserved unless `-f`/`--force` is given, and git-tracked files are never overwritten.
+
+```zsh
+wt-bootstrap [options] [target]
+```
+
+Options:
+
+- `--from <worktree>` — source worktree to copy local-config files from (default: default branch worktree)
+- `-n`, `--dry-run` — preview files to copy/link and install/post commands without modifying disk
+- `--no-install` — skip automatic dependency installation and `@install` commands
+- `-f`, `--force` — overwrite existing destination files/symlinks in target
+- `--init-config` — create a commented repo-local manifest template at `<git-common-dir>/info/wt-bootstrap` (non-destructive)
+- `-C`, `--repo <path>` — run against the repository at `<path>`
+- `-h`, `--help` — show usage
+
+Repo-local configuration in `<git-common-dir>/info/` (e.g. `.bare/info/` or `<repo>.git/info/`):
+
+- `<git-common-dir>/info/exclude` — Git's native untracked ignore list shared across all worktrees (ignored local-config files here are automatically discovered by `wt-bootstrap` without modifying tracked `.gitignore`).
+- `<git-common-dir>/info/wt-bootstrap` — untracked per-repo manifest shared across all worktrees supporting extra copy paths/globs, `!exclude` patterns, `@from <worktree>`, `@link <relpath>` (symlink instead of copy), `@install off|<cmd>`, and `@post <cmd>`.
+
+#### `wt-carry`
+
+Move only the listed uncommitted changes (staged, unstaged, and untracked) from `<source>` to `<dest>` using `git stash push -u -- <paths...>` in `<source>` and `git stash pop` in `<dest>`. Requires `--` and at least one path; on conflict in `<dest>`, preserves `stash@{0}` and exits `1`.
+
+```zsh
+wt-carry [options] <source> <dest> -- <paths...>
+```
+
+Options:
+
+- `-n`, `--dry-run` — preview matching changes and stash commands without modifying worktrees or stashes
 - `-C`, `--repo <path>` — run against the repository at `<path>`
 - `-h`, `--help` — show usage
 

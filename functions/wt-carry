@@ -1,0 +1,249 @@
+# Carry uncommitted changes for selected paths from one git worktree to another.
+emulate -L zsh
+setopt local_options extended_glob pipe_fail
+
+local dry_run=0
+local repo_arg=""
+local saw_dash=0
+local -a positional=()
+local -a paths=()
+
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      cat <<'EOF'
+Usage: wt-carry [options] <source> <dest> -- <paths...>
+
+Carry uncommitted changes (staged, unstaged, and untracked) matching <paths...>
+from <source> worktree to <dest> worktree via git stash push/pop. Paths are
+interpreted relative to the <source> worktree root.
+
+Options:
+  -n, --dry-run      Preview matching changes and stash commands without modifying worktrees
+  -C, --repo <path>  Run against the repository at <path>
+  -h, --help         Show this help message
+
+Examples:
+  wt-carry main feat/login -- src/auth.zsh
+  wt-carry --dry-run feat/a feat/b -- src/ tests/auth.zsh
+  wt-carry -C ~/repos/widget.git main fix/bug -- README.md
+EOF
+      return 0
+      ;;
+    -n|--dry-run)
+      dry_run=1
+      shift
+      ;;
+    -C|--repo)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "wt-carry: $1 requires a repository path"
+        return 2
+      fi
+      repo_arg="$2"
+      shift 2
+      ;;
+    --repo=*)
+      repo_arg="${1#--repo=}"
+      if [[ -z "$repo_arg" ]]; then
+        print -u2 -- "wt-carry: --repo requires a repository path"
+        return 2
+      fi
+      shift
+      ;;
+    --)
+      saw_dash=1
+      shift
+      paths=("$@")
+      break
+      ;;
+    -*)
+      print -u2 -- "wt-carry: unknown option: $1"
+      print -u2 -- "Run 'wt-carry --help' for usage."
+      return 2
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if (( ! saw_dash )); then
+  if (( ${#positional} > 0 )); then
+    print -u2 -- "wt-carry: '--' is required to separate <source> <dest> from <paths...>"
+  fi
+  print -u2 -- "Usage: wt-carry [options] <source> <dest> -- <paths...>"
+  return 2
+fi
+
+if (( ${#positional} != 2 )); then
+  print -u2 -- "wt-carry: expected <source> and <dest> worktrees before '--'"
+  print -u2 -- "Usage: wt-carry [options] <source> <dest> -- <paths...>"
+  return 2
+fi
+
+if [[ -z "${positional[1]}" || -z "${positional[2]}" ]]; then
+  print -u2 -- "wt-carry: <source> and <dest> must not be empty"
+  print -u2 -- "Usage: wt-carry [options] <source> <dest> -- <paths...>"
+  return 2
+fi
+
+if (( ${#paths} == 0 )); then
+  print -u2 -- "wt-carry: at least one path is required after '--'"
+  print -u2 -- "Usage: wt-carry [options] <source> <dest> -- <paths...>"
+  return 2
+fi
+
+local p=""
+for p in "${paths[@]}"; do
+  if [[ -z "$p" ]]; then
+    print -u2 -- "wt-carry: path arguments after '--' must not be empty"
+    print -u2 -- "Usage: wt-carry [options] <source> <dest> -- <paths...>"
+    return 2
+  fi
+done
+
+if (( ! $+commands[git] )); then
+  print -u2 -- "wt-carry: git is required but was not found in PATH"
+  return 1
+fi
+
+(( $+functions[_wt-common] )) || autoload -Uz _wt-common
+
+local wt_common_dir="" wt_root_dir="" wt_is_bare=0 wt_base_dir="" wt_prefix=""
+if ! _wt-common resolve-repo "$repo_arg"; then
+  if [[ -n "$repo_arg" ]]; then
+    print -u2 -- "wt-carry: not a git repository: $repo_arg"
+  else
+    print -u2 -- "wt-carry: not inside a git repository (use -C/--repo <path> to specify one)"
+  fi
+  return 1
+fi
+
+local -a wt_paths=() wt_heads=() wt_branches=() wt_bare=() wt_detached=() wt_locked=() wt_prunable=()
+_wt-common list-worktrees "$wt_common_dir"
+
+local REPLY=""
+local wt_match_index=0
+local -a wt_ambiguous=()
+local rc=0
+local idx
+
+_wt-common resolve-worktree "${positional[1]}" 1 || rc=$?
+if (( rc == 2 )); then
+  print -u2 -- "wt-carry: ambiguous source worktree '${positional[1]}'; matches:"
+  for idx in "${wt_ambiguous[@]}"; do
+    print -u2 -- "  ${wt_paths[idx]}"
+  done
+  return 2
+elif (( rc != 0 )); then
+  print -u2 -- "wt-carry: source worktree not found: ${positional[1]}"
+  print -u2 -- "Run 'wt-list' to see available worktrees."
+  return 1
+fi
+local source_idx=$wt_match_index
+local source_path="${wt_paths[source_idx]}"
+
+if (( wt_bare[source_idx] )); then
+  print -u2 -- "wt-carry: cannot carry from bare repository: $source_path"
+  return 1
+fi
+if [[ ! -d "$source_path" ]]; then
+  print -u2 -- "wt-carry: source worktree directory does not exist: $source_path"
+  return 1
+fi
+
+REPLY=""
+wt_match_index=0
+wt_ambiguous=()
+rc=0
+_wt-common resolve-worktree "${positional[2]}" 1 || rc=$?
+if (( rc == 2 )); then
+  print -u2 -- "wt-carry: ambiguous destination worktree '${positional[2]}'; matches:"
+  for idx in "${wt_ambiguous[@]}"; do
+    print -u2 -- "  ${wt_paths[idx]}"
+  done
+  return 2
+elif (( rc != 0 )); then
+  print -u2 -- "wt-carry: destination worktree not found: ${positional[2]}"
+  print -u2 -- "Run 'wt-list' to see available worktrees."
+  return 1
+fi
+local dest_idx=$wt_match_index
+local dest_path="${wt_paths[dest_idx]}"
+
+if (( wt_bare[dest_idx] )); then
+  print -u2 -- "wt-carry: cannot carry to bare repository: $dest_path"
+  return 1
+fi
+if [[ ! -d "$dest_path" ]]; then
+  print -u2 -- "wt-carry: destination worktree directory does not exist: $dest_path"
+  return 1
+fi
+
+if [[ "$source_path" == "$dest_path" ]]; then
+  print -u2 -- "wt-carry: source and destination worktrees are the same: $source_path"
+  return 2
+fi
+
+local wt_busy_reason="" wt_busy_tag=""
+if _wt-common is-worktree-busy "$source_path"; then
+  print -u2 -- "wt-carry: source worktree '$source_path' has a $wt_busy_reason (finish or abort it first)"
+  return 1
+fi
+if _wt-common is-worktree-busy "$dest_path"; then
+  print -u2 -- "wt-carry: destination worktree '$dest_path' has a $wt_busy_reason (finish or abort it first)"
+  return 1
+fi
+
+local status_out=""
+if ! status_out="$(command git -C "$source_path" status --porcelain --untracked-files=all -- "${paths[@]}")"; then
+  print -u2 -- "wt-carry: failed to inspect changes in '$source_path' for specified paths"
+  return 1
+fi
+
+if [[ -z "$status_out" ]]; then
+  print -u2 -- "wt-carry: no uncommitted changes in '$source_path' matching specified paths"
+  return 1
+fi
+
+if (( dry_run )); then
+  print -r -- "Would carry changes from $source_path to $dest_path:"
+  local line=""
+  while IFS= read -r line; do
+    print -r -- "  $line"
+  done <<< "$status_out"
+  print -r -- "Would run in $source_path: git stash push -u -- ${(j: :)${(q-)paths[@]}}"
+  print -r -- "Would run in $dest_path: git stash pop"
+  return 0
+fi
+
+local source_label="${wt_branches[source_idx]:-${source_path:t}}"
+local dest_label="${wt_branches[dest_idx]:-${dest_path:t}}"
+local stash_msg="wt-carry: ${source_label} -> ${dest_label}"
+
+local before_stash=""
+before_stash="$(command git -C "$wt_common_dir" rev-parse --verify --quiet refs/stash 2>/dev/null || true)"
+
+if ! command git -C "$source_path" stash push -u -m "$stash_msg" -- "${paths[@]}"; then
+  print -u2 -- "wt-carry: failed to stash changes from '$source_path'"
+  return 1
+fi
+
+local after_stash=""
+after_stash="$(command git -C "$wt_common_dir" rev-parse --verify --quiet refs/stash 2>/dev/null || true)"
+
+if [[ -z "$after_stash" || "$after_stash" == "$before_stash" ]]; then
+  print -u2 -- "wt-carry: git stash push did not create a new stash entry; aborting without modifying '$dest_path'"
+  return 1
+fi
+
+if ! command git -C "$dest_path" stash pop; then
+  print -u2 -- "wt-carry: conflict or error applying stashed changes to '$dest_path'"
+  print -u2 -- "wt-carry: stash was kept (stash@{0}: $stash_msg)"
+  print -u2 -- "wt-carry: inspect with 'git stash show -p stash@{0}', or recover/clean up with 'git stash apply' / 'git stash drop'"
+  return 1
+fi
+
+print -r -- "Carried changes from $source_path to $dest_path (${#paths} path(s))"
+return 0

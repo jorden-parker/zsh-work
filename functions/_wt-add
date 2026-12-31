@@ -16,6 +16,8 @@ _arguments -s -S -C \
   '(--no-track)--track[Configure upstream tracking for the branch]' \
   '(--track)--no-track[Do not configure upstream tracking for the branch]' \
   '--no-cd[Stay in current directory instead of entering new worktree]' \
+  '--no-bootstrap[Skip running wt-bootstrap after creating worktree]' \
+  '--no-install[Skip dependency installation during wt-bootstrap]' \
   '(-n --dry-run)'{-n,--dry-run}'[Preview worktree creation without making changes]' \
   '(-C --repo)'{-C,--repo=}'[Run against repository at path]:repository:_files -/' \
   '1:branch or commit:->target' \

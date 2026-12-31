@@ -8,6 +8,8 @@ local detach=0
 local do_fetch=0
 local track_mode=""
 local do_cd=1
+local do_bootstrap=1
+local no_install=0
 local dry_run=0
 local repo_arg=""
 local -a positional=()
@@ -34,6 +36,8 @@ Options:
   --track            Configure upstream tracking for the branch
   --no-track         Do not configure upstream tracking for the branch
   --no-cd            Stay in the current directory instead of entering the new worktree
+  --no-bootstrap     Skip running wt-bootstrap after creating the worktree
+  --no-install       Pass --no-install to wt-bootstrap (copy local-config files, skip dependency installation)
   -n, --dry-run      Preview the worktree path and branch action without making changes
   -C, --repo <path>  Run against the repository at <path>
   -h, --help         Show this help message
@@ -118,6 +122,14 @@ EOF
       ;;
     --no-cd)
       do_cd=0
+      shift
+      ;;
+    --no-bootstrap)
+      do_bootstrap=0
+      shift
+      ;;
+    --no-install)
+      no_install=1
       shift
       ;;
     -n|--dry-run)
@@ -258,6 +270,13 @@ if (( detach )); then
   display_ref="detached at $short_sha"
   if (( dry_run )); then
     print -- "Would create worktree at $target ($display_ref)"
+    if (( do_bootstrap )); then
+      if (( no_install )); then
+        print -- "Would bootstrap worktree $target (--no-install)"
+      else
+        print -- "Would bootstrap worktree $target"
+      fi
+    fi
     (( do_cd )) && print -- "Would change directory to $target"
     return 0
   fi
@@ -346,6 +365,13 @@ elif [[ -n "$create_mode" ]]; then
       print -- "Would reset existing branch '$branch' (was $existing_sha) to $start_point"
     fi
     print -- "Would create worktree at $target ($display_ref)"
+    if (( do_bootstrap )); then
+      if (( no_install )); then
+        print -- "Would bootstrap worktree $target (--no-install)"
+      else
+        print -- "Would bootstrap worktree $target"
+      fi
+    fi
     (( do_cd )) && print -- "Would change directory to $target"
     return 0
   fi
@@ -455,6 +481,13 @@ else
     display_ref="$local_branch"
     if (( dry_run )); then
       print -- "Would create worktree at $target ($display_ref)"
+      if (( do_bootstrap )); then
+        if (( no_install )); then
+          print -- "Would bootstrap worktree $target (--no-install)"
+        else
+          print -- "Would bootstrap worktree $target"
+        fi
+      fi
       (( do_cd )) && print -- "Would change directory to $target"
       return 0
     fi
@@ -473,6 +506,13 @@ else
     display_ref="$local_branch tracking ${found_remote}/${local_branch}"
     if (( dry_run )); then
       print -- "Would create worktree at $target ($display_ref)"
+      if (( do_bootstrap )); then
+        if (( no_install )); then
+          print -- "Would bootstrap worktree $target (--no-install)"
+        else
+          print -- "Would bootstrap worktree $target"
+        fi
+      fi
       (( do_cd )) && print -- "Would change directory to $target"
       return 0
     fi
@@ -482,6 +522,16 @@ else
 fi
 
 print -- "Created worktree at $target ($display_ref)"
+
+if (( do_bootstrap )); then
+  (( $+functions[wt-bootstrap] )) || autoload -Uz wt-bootstrap
+  local -a bootstrap_args=(-C "$wt_common_dir")
+  (( no_install )) && bootstrap_args+=(--no-install)
+  bootstrap_args+=("$target")
+  if ! wt-bootstrap "${bootstrap_args[@]}"; then
+    print -u2 -- "wt-add: warning: wt-bootstrap failed (worktree was created at $target)"
+  fi
+fi
 
 if (( do_cd )); then
   builtin cd -- "$target" || return $?

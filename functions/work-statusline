@@ -3,7 +3,7 @@ local _zw_caller_psubst=0
 [[ -o prompt_subst ]] && _zw_caller_psubst=1
 
 emulate -L zsh
-setopt local_options extended_glob pipe_fail no_sh_word_split
+setopt local_options extended_glob pipe_fail no_sh_word_split no_local_traps
 
 local cmd=""
 local opt_style=""

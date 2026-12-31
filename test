@@ -1051,6 +1051,7 @@ test_zsh_completions_interactive() {
     zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone --https acme/widget" >/dev/null
     zsh -fc "source '$repo_dir/init.zsh' && wt-add --repo widget.git --no-cd main" >/dev/null
     zsh -fc "source '$repo_dir/init.zsh' && wt-add --repo widget.git --no-cd -b feat/alpha" >/dev/null
+    echo "dirty-comp" > widget-main/carry-me.txt
   )
 
   comp_results=$(
@@ -1124,6 +1125,12 @@ EOF
       run_case "wt_add_help"   "wt-add --help -"
       run_case "wt_add_branch" "wt-add --repo widget.git "
       run_case "wt_add_pass"   "wt-add main -- --lo"
+      run_case "wt_bs_opts"    "wt-bootstrap -"
+      run_case "wt_bs_from"    "wt-bootstrap --repo widget.git --from "
+      run_case "wt_bs_target"  "wt-bootstrap --repo widget.git "
+      run_case "wt_carry_opts" "wt-carry -"
+      run_case "wt_carry_src"  "wt-carry --repo widget.git "
+      run_case "wt_carry_path" "wt-carry --repo widget.git main feat/alpha -- "
       run_case "wt_cd_opts"    "wt-cd -"
       run_case "wt_cd_wt"      "wt-cd --repo widget.git "
       run_case "wt_list_opts"  "wt-list -"
@@ -1172,11 +1179,30 @@ EOF
   assert_contains "$wt_add_opts" "--detach" "completion: wt-add offers --detach"
   assert_contains "$wt_add_opts" "--fetch" "completion: wt-add offers --fetch"
   assert_contains "$wt_add_opts" "--no-cd" "completion: wt-add offers --no-cd"
+  assert_contains "$wt_add_opts" "--no-bootstrap" "completion: wt-add offers --no-bootstrap"
+  assert_contains "$wt_add_opts" "--no-install" "completion: wt-add offers --no-install"
   assert_contains "$wt_add_opts" "--dry-run" "completion: wt-add offers --dry-run"
   assert_contains "$wt_add_opts" "--repo" "completion: wt-add offers --repo"
   assert_eq "$(get_case "wt_add_help")" "" "completion: wt-add --help excludes other options"
   assert_contains "$(get_case "wt_add_branch")" "feat/alpha" "completion: wt-add --repo completes repository branches"
   assert_contains "$(get_case "wt_add_pass")" "--lock" "completion: wt-add -- delegates to git worktree add options"
+
+  wt_bs_opts=$(get_case "wt_bs_opts")
+  assert_contains "$wt_bs_opts" "--help" "completion: wt-bootstrap offers --help"
+  assert_contains "$wt_bs_opts" "--from" "completion: wt-bootstrap offers --from"
+  assert_contains "$wt_bs_opts" "--dry-run" "completion: wt-bootstrap offers --dry-run"
+  assert_contains "$wt_bs_opts" "--no-install" "completion: wt-bootstrap offers --no-install"
+  assert_contains "$wt_bs_opts" "--force" "completion: wt-bootstrap offers --force"
+  assert_contains "$wt_bs_opts" "--init-config" "completion: wt-bootstrap offers --init-config"
+  assert_contains "$(get_case "wt_bs_from")" "feat/alpha" "completion: wt-bootstrap --from completes worktrees"
+  assert_contains "$(get_case "wt_bs_target")" "feat/alpha" "completion: wt-bootstrap completes target worktrees"
+
+  wt_carry_opts=$(get_case "wt_carry_opts")
+  assert_contains "$wt_carry_opts" "--help" "completion: wt-carry offers --help"
+  assert_contains "$wt_carry_opts" "--dry-run" "completion: wt-carry offers --dry-run"
+  assert_contains "$wt_carry_opts" "--repo" "completion: wt-carry offers --repo"
+  assert_contains "$(get_case "wt_carry_src")" "feat/alpha" "completion: wt-carry completes worktrees"
+  assert_contains "$(get_case "wt_carry_path")" "carry-me.txt" "completion: wt-carry completes dirty paths after --"
 
   wt_cd_opts=$(get_case "wt_cd_opts")
   assert_contains "$wt_cd_opts" "--help" "completion: wt-cd offers --help"
@@ -1624,6 +1650,499 @@ EOF
   assert_contains "$zpty_sl_out" "FAIL_HAS_EXIT1=1" "zpty live shell displays non-zero exit code after failing command"
   assert_contains "$zpty_sl_out" "ENTER_CLEARS_EXIT=1" "zpty live shell clears error badge on empty Enter"
   assert_contains "$zpty_sl_out" "OFF_RESTORED=1" "zpty live shell restores original prompt on work-statusline off"
+
+  # 6g. Responsive zoom/narrow widths (all 4 styles down to 10 cols, wide chars, and live SIGWINCH reflow)
+  narrow_stress=$(
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" \
+      SSH_CONNECTION="10.0.0.1 1234 10.0.0.2 22" \
+      AWS_PROFILE="prod-admin" \
+      zsh -fc "
+        source '$repo_dir/init.zsh'
+        failures=0
+        for st in sleek pill compact minimal; do
+          for icons in unicode ascii; do
+            for cols in 80 60 45 35 25 18 12 10; do
+              out=\$(work-statusline render --style \"\$st\" --icons \"\$icons\" --columns \"\$cols\" --exit 1 --duration 3.2 --demo)
+              line1=\"\${out%%\$'\\n'*}\"
+              w=\${(m)#line1}
+              if (( w > cols - 1 )); then
+                print -u2 -- \"OVERFLOW st=\$st icons=\$icons cols=\$cols w=\$w\"
+                (( failures++ ))
+              fi
+            done
+          done
+        done
+        print -r -- \"FAILURES=\$failures\"
+      "
+  )
+  assert_eq "$narrow_stress" "FAILURES=0" "statusline fits within columns-1 across all styles and widths (80 down to 10 cols)"
+
+  # Wide-char (CJK + emoji) path fits cleanly within narrow column budget
+  wide_dir="$sl_tmp/日本語/🚀app"
+  mkdir -p "$wide_dir"
+  wide_stress=$(
+    cd "$wide_dir"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      zsh -fc "
+        source '$repo_dir/init.zsh'
+        failures=0
+        for st in sleek pill compact minimal; do
+          for cols in 40 24 15; do
+            out=\$(work-statusline render --style \"\$st\" --columns \"\$cols\" --demo)
+            line1=\"\${out%%\$'\\n'*}\"
+            w=\${(m)#line1}
+            if (( w > cols - 1 )); then
+              (( failures++ ))
+            fi
+          done
+        done
+        print -r -- \"WIDE_FAILURES=\$failures\"
+      "
+  )
+  assert_eq "$wide_stress" "WIDE_FAILURES=0" "statusline display-width truncation handles wide CJK/emoji paths cleanly"
+
+  # Live SIGWINCH resize reflow (zooming in and back out) + chaining/restoring user TRAPWINCH
+  if command -v python3 >/dev/null 2>&1; then
+    winch_out=$(
+      REPO_DIR="$repo_dir" SL_XDG="$sl_xdg" SL_HOME="$sl_home" WORK_WT="$sl_work/widget-main" python3 - <<'PY'
+import os, pty, fcntl, termios, struct, time, select
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = "xterm-256color"
+    os.environ["NO_COLOR"] = "1"
+    os.environ["XDG_CONFIG_HOME"] = os.environ["SL_XDG"]
+    os.environ["HOME"] = os.environ["SL_HOME"]
+    os.environ["SSH_CONNECTION"] = "10.0.0.1 1234 10.0.0.2 22"
+    os.chdir(os.environ["WORK_WT"])
+    os.execvp("zsh", ["zsh", "-f", "-i"])
+
+def set_size(cols, rows=24):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+def read_all(timeout=0.35):
+    out = b""
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], max(0.01, end - time.time()))
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                out += chunk
+            except OSError:
+                break
+        elif out:
+            break
+    return out
+
+set_size(100, 24)
+read_all(0.4)
+os.write(fd, b"TRAPWINCH() { _UWINCH=$(( ${_UWINCH:-0} + 1 )); }\n")
+read_all(0.3)
+os.write(fd, f"source {os.environ['REPO_DIR']}/init.zsh\n".encode())
+read_all(0.4)
+os.write(fd, b"work-statusline on --icons ascii\n")
+read_all(0.4)
+
+for c in (50, 25, 100):
+    set_size(c, 24)
+    read_all(0.35)
+    os.write(fd, b"print -- \"WINCH_${COLUMNS}_W=${(m)#${PROMPT%%$'\\n'*}}_U=${_UWINCH:-0}\"\n")
+    chk = read_all(0.35).decode("utf-8", "replace")
+    for line in chk.splitlines():
+        s = line.strip()
+        if s.startswith("WINCH_"):
+            print(s)
+
+os.write(fd, b"work-statusline off\n")
+read_all(0.3)
+os.write(fd, b"print -- \"RESTORED_HAS_UWINCH=$([[ ${functions[TRAPWINCH]:-} == *_UWINCH* ]] && echo 1 || echo 0)\"\n")
+off_chk = read_all(0.3).decode("utf-8", "replace")
+for line in off_chk.splitlines():
+    s = line.strip()
+    if s.startswith("RESTORED_HAS_UWINCH="):
+        print(s)
+
+os.write(fd, b"exit\n")
+read_all(0.2)
+os.close(fd)
+os.waitpid(pid, 0)
+PY
+    )
+    assert_contains "$winch_out" "WINCH_50_W=49_U=1" "SIGWINCH live-reflows prompt to 49 cols when zooming to 50 cols and chains user TRAPWINCH"
+    assert_contains "$winch_out" "WINCH_25_W=24_U=2" "SIGWINCH live-reflows prompt to 24 cols when zooming to 25 cols"
+    assert_contains "$winch_out" "WINCH_100_W=99_U=3" "SIGWINCH restores full 99-col prompt when zooming back out to 100 cols"
+    assert_contains "$winch_out" "RESTORED_HAS_UWINCH=1" "work-statusline off restores pre-existing user TRAPWINCH"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 7. wt-bootstrap, wt-add bootstrap integration, .bare/info, and wt-carry tests
+# ---------------------------------------------------------------------------
+
+test_wt_bootstrap_and_add_integration() {
+  bs_dir="$tmp_root/wt-bootstrap-suite"
+  bs_bin="$bs_dir/fakebin"
+  mkdir -p "$bs_dir" "$bs_bin"
+
+  # Fake package manager stubs that record calls into $INSTALL_LOG
+  cat >"$bs_bin/pnpm" <<'EOF'
+#!/bin/sh
+echo "pnpm $*" >> "${INSTALL_LOG:?}"
+mkdir -p node_modules
+EOF
+  chmod +x "$bs_bin/pnpm"
+
+  # Create a bare-container (.bare + .git pointer) repo with tracked .gitignore, .claude/settings.json, package.json, pnpm-lock.yaml
+  bs_src="$bs_dir/src-app"
+  bs_remote="$bs_dir/remote-app.git"
+  mkdir -p "$bs_src/.claude"
+  git -C "$bs_src" init -b main >/dev/null 2>&1
+  git -C "$bs_src" config user.name "Test User"
+  git -C "$bs_src" config user.email "test@example.com"
+  cat >"$bs_src/.gitignore" <<'EOF'
+.env
+.env.*
+*.local
+*.local.*
+.envrc
+.npmrc
+.claude/settings.local.json
+node_modules/
+dist/
+.DS_Store
+EOF
+  echo '{"shared":true}' >"$bs_src/.claude/settings.json"
+  echo '{"name":"demo"}' >"$bs_src/package.json"
+  echo "lockfileVersion: 9" >"$bs_src/pnpm-lock.yaml"
+  echo "hello" >"$bs_src/README.md"
+  git -C "$bs_src" add .gitignore .claude/settings.json package.json pnpm-lock.yaml README.md
+  git -C "$bs_src" commit -m "initial" >/dev/null 2>&1
+  git clone --bare "$bs_src" "$bs_remote" >/dev/null 2>&1
+
+  proj="$bs_dir/project"
+  mkdir -p "$proj"
+  git clone --bare "$bs_remote" "$proj/.bare" >/dev/null 2>&1
+  git -C "$proj/.bare" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+  git -C "$proj/.bare" fetch --quiet origin
+  printf 'gitdir: ./.bare\n' >"$proj/.git"
+
+  # Test wt-add when default branch worktree does NOT exist yet: bootstrap fails, but wt-add STILL exits 0!
+  no_main_rc=0
+  no_main_out=$(
+    cd "$proj"
+    INSTALL_LOG="$bs_dir/install.log" PATH="$bs_bin:$PATH" \
+      zsh -fc "source '$repo_dir/init.zsh' && wt-add --no-cd -b feat/before-main 2>&1"
+  ) || no_main_rc=$?
+  assert_eq "$no_main_rc" "0" "wt-add exits 0 even when wt-bootstrap fails (missing default branch worktree)"
+  assert_contains "$no_main_out" "warning: wt-bootstrap failed" "wt-add prints warning when wt-bootstrap fails"
+  if [ -d "$proj/feat-before-main" ]; then
+    pass "wt-add still creates worktree when bootstrap fails"
+  else
+    fail "wt-add failed to create worktree when bootstrap failed"
+  fi
+  (
+    cd "$proj"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-remove -D feat/before-main" >/dev/null
+  )
+
+  # Now create the main worktree (with --no-install so we don't trigger fake pnpm on main)
+  (
+    cd "$proj"
+    INSTALL_LOG="$bs_dir/install.log" PATH="$bs_bin:$PATH" \
+      zsh -fc "source '$repo_dir/init.zsh' && wt-add --no-cd --no-install main" >/dev/null
+  )
+
+  # Populate gitignored local-config files + heavy ignored dirs + .bare/info/exclude ignored file in main
+  echo "API_KEY=secret" >"$proj/main/.env"
+  echo "DEV_PORT=3000" >"$proj/main/.env.development"
+  echo "local-override" >"$proj/main/app.local"
+  echo "use flake" >"$proj/main/.envrc"
+  echo "//registry.npmjs.org/:_authToken=tok" >"$proj/main/.npmrc"
+  echo '{"local":true}' >"$proj/main/.claude/settings.local.json"
+  echo "claude-notes" >"$proj/main/CLAUDE.local.md"
+  mkdir -p "$proj/main/node_modules/pkg" "$proj/main/dist"
+  echo "heavy" >"$proj/main/node_modules/pkg/index.js"
+  echo "built" >"$proj/main/dist/bundle.js"
+  echo "junk" >"$proj/main/.DS_Store"
+
+  # Add a repo-local ignore via .bare/info/exclude (without touching tracked .gitignore!)
+  printf 'CLAUDE.local.md\nsecrets/\n' >>"$proj/.bare/info/exclude"
+  mkdir -p "$proj/main/secrets"
+  echo "dev-secret" >"$proj/main/secrets/dev.json"
+  echo "prod-secret" >"$proj/main/.env.production"
+
+  # Test wt-bootstrap --init-config (dry-run, then create, then idempotent second run)
+  init_dry=$(
+    cd "$proj/main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-bootstrap --init-config --dry-run"
+  )
+  assert_contains "$init_dry" "Would create bootstrap config:" "wt-bootstrap --init-config --dry-run previews manifest path"
+  if [ ! -e "$proj/.bare/info/wt-bootstrap" ]; then
+    pass "wt-bootstrap --init-config --dry-run does not create file"
+  else
+    fail "wt-bootstrap --init-config --dry-run unexpectedly created file"
+  fi
+  (
+    cd "$proj/main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-bootstrap --init-config" >/dev/null
+  )
+  if [ -f "$proj/.bare/info/wt-bootstrap" ]; then
+    pass "wt-bootstrap --init-config creates .bare/info/wt-bootstrap"
+  else
+    fail "wt-bootstrap --init-config did not create .bare/info/wt-bootstrap"
+  fi
+  # Append repo-local manifest rules: include secrets/dev.json, exclude .env.production, @post marker
+  cat >>"$proj/.bare/info/wt-bootstrap" <<'EOF'
+secrets/dev.json
+!.env.production
+@post touch .post-ran
+EOF
+
+  # Ensure .bare/info/* leaves git status completely clean!
+  main_dirty=$(git -C "$proj/main" status --porcelain)
+  assert_eq "$main_dirty" "" ".bare/info/exclude and .bare/info/wt-bootstrap leave git status clean"
+
+  # Test wt-add --dry-run previews bootstrap (default, --no-install, --no-bootstrap)
+  add_dry_default=$(
+    cd "$proj/main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --dry-run -b feat/dry-bs"
+  )
+  assert_contains "$add_dry_default" "Would bootstrap worktree" "wt-add --dry-run previews wt-bootstrap"
+
+  add_dry_noinst=$(
+    cd "$proj/main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --dry-run --no-install -b feat/dry-bs"
+  )
+  assert_contains "$add_dry_noinst" "Would bootstrap worktree" "wt-add --dry-run --no-install previews bootstrap"
+  assert_contains "$add_dry_noinst" "(--no-install)" "wt-add --dry-run --no-install notes --no-install"
+
+  add_dry_nobs=$(
+    cd "$proj/main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --dry-run --no-bootstrap -b feat/dry-bs"
+  )
+  assert_not_contains "$add_dry_nobs" "Would bootstrap worktree" "wt-add --dry-run --no-bootstrap omits bootstrap preview"
+
+  # Test wt-add (default): creates worktree, copies local-config + manifest includes, skips excludes/node_modules, runs pnpm install & @post
+  rm -f "$bs_dir/install.log"
+  (
+    cd "$proj/main"
+    INSTALL_LOG="$bs_dir/install.log" PATH="$bs_bin:$PATH" \
+      zsh -fc "source '$repo_dir/init.zsh' && wt-add --no-cd -b feat/auto-bs" >/dev/null
+  )
+  assert_eq "$(cat "$proj/feat-auto-bs/.env")" "API_KEY=secret" "wt-add auto-bootstrap copies .env"
+  assert_eq "$(cat "$proj/feat-auto-bs/.env.development")" "DEV_PORT=3000" "wt-add auto-bootstrap copies .env.*"
+  assert_eq "$(cat "$proj/feat-auto-bs/app.local")" "local-override" "wt-add auto-bootstrap copies *.local"
+  assert_eq "$(cat "$proj/feat-auto-bs/.envrc")" "use flake" "wt-add auto-bootstrap copies .envrc"
+  assert_eq "$(cat "$proj/feat-auto-bs/.npmrc")" "//registry.npmjs.org/:_authToken=tok" "wt-add auto-bootstrap copies .npmrc"
+  assert_eq "$(cat "$proj/feat-auto-bs/.claude/settings.local.json")" '{"local":true}' "wt-add auto-bootstrap copies gitignored .claude/ local config"
+  assert_eq "$(cat "$proj/feat-auto-bs/CLAUDE.local.md")" "claude-notes" "wt-add auto-bootstrap copies files ignored via .bare/info/exclude"
+  assert_eq "$(cat "$proj/feat-auto-bs/secrets/dev.json")" "dev-secret" "wt-add auto-bootstrap copies extra manifest include from .bare/info/wt-bootstrap"
+  if [ ! -e "$proj/feat-auto-bs/.env.production" ]; then
+    pass "wt-bootstrap honors !exclude pattern in .bare/info/wt-bootstrap"
+  else
+    fail "wt-bootstrap copied excluded file .env.production"
+  fi
+  if [ ! -e "$proj/feat-auto-bs/dist" ] && [ ! -e "$proj/feat-auto-bs/.DS_Store" ]; then
+    pass "wt-bootstrap excludes dist/ and .DS_Store"
+  else
+    fail "wt-bootstrap unexpectedly copied dist/ or .DS_Store"
+  fi
+  assert_contains "$(cat "$bs_dir/install.log")" "pnpm install" "wt-add auto-bootstrap auto-detects and runs pnpm install"
+  if [ -f "$proj/feat-auto-bs/.post-ran" ]; then
+    pass "wt-bootstrap runs @post command from .bare/info/wt-bootstrap"
+  else
+    fail "wt-bootstrap did not run @post command"
+  fi
+
+  # Test wt-add --no-install: copies files but does NOT run pnpm install
+  rm -f "$bs_dir/install.log"
+  (
+    cd "$proj/main"
+    INSTALL_LOG="$bs_dir/install.log" PATH="$bs_bin:$PATH" \
+      zsh -fc "source '$repo_dir/init.zsh' && wt-add --no-cd --no-install -b feat/no-inst" >/dev/null
+  )
+  assert_eq "$(cat "$proj/feat-no-inst/.env")" "API_KEY=secret" "wt-add --no-install still copies .env"
+  if [ ! -e "$bs_dir/install.log" ]; then
+    pass "wt-add --no-install skips dependency installation"
+  else
+    fail "wt-add --no-install unexpectedly ran install"
+  fi
+
+  # Test wt-add --no-bootstrap: skips both copying and install
+  rm -f "$bs_dir/install.log"
+  (
+    cd "$proj/main"
+    INSTALL_LOG="$bs_dir/install.log" PATH="$bs_bin:$PATH" \
+      zsh -fc "source '$repo_dir/init.zsh' && wt-add --no-cd --no-bootstrap -b feat/no-bs" >/dev/null
+  )
+  if [ ! -e "$proj/feat-no-bs/.env" ] && [ ! -e "$bs_dir/install.log" ] && [ ! -e "$proj/feat-no-bs/.post-ran" ]; then
+    pass "wt-add --no-bootstrap skips file copy, install, and post steps"
+  else
+    fail "wt-add --no-bootstrap unexpectedly ran bootstrap actions"
+  fi
+
+  # Test standalone wt-bootstrap --dry-run, --from, non-destructive skip, -f/--force, and @link
+  echo "CUSTOM_ENV=from-feat" >"$proj/feat-no-inst/.env"
+  bs_dry=$(
+    cd "$proj/feat-no-bs"
+    INSTALL_LOG="$bs_dir/install.log" PATH="$bs_bin:$PATH" \
+      zsh -fc "source '$repo_dir/init.zsh' && wt-bootstrap --dry-run --from feat/no-inst"
+  )
+  assert_contains "$bs_dry" "Would copy: .env" "wt-bootstrap --dry-run previews files to copy"
+  assert_contains "$bs_dry" "Would run install: pnpm install" "wt-bootstrap --dry-run previews install command"
+  if [ ! -e "$proj/feat-no-bs/.env" ] && [ ! -e "$bs_dir/install.log" ]; then
+    pass "wt-bootstrap --dry-run makes zero filesystem mutations"
+  else
+    fail "wt-bootstrap --dry-run modified disk"
+  fi
+
+  # Pre-create .env in target to test non-destructive skip, then overwrite with --force
+  echo "KEEP_ME=1" >"$proj/feat-no-bs/.env"
+  bs_skip=$(
+    cd "$proj/feat-no-bs"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-bootstrap --no-install --from feat/no-inst"
+  )
+  assert_contains "$bs_skip" "Skipped existing: .env" "wt-bootstrap skips existing files by default"
+  assert_eq "$(cat "$proj/feat-no-bs/.env")" "KEEP_ME=1" "wt-bootstrap preserves existing file contents without --force"
+
+  (
+    cd "$proj/feat-no-bs"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-bootstrap --no-install --force --from feat/no-inst" >/dev/null
+  )
+  assert_eq "$(cat "$proj/feat-no-bs/.env")" "CUSTOM_ENV=from-feat" "wt-bootstrap --force overwrites existing file from --from source"
+
+  # Test @link and @install failure -> wt-add still exits 0!
+  cat >"$proj/.bare/info/wt-bootstrap" <<'EOF'
+@link .envrc
+@install exit 42
+EOF
+  fail_inst_rc=0
+  fail_inst_out=$(
+    cd "$proj/main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --no-cd -b feat/fail-inst 2>&1"
+  ) || fail_inst_rc=$?
+  assert_eq "$fail_inst_rc" "0" "wt-add exits 0 when @install fails inside wt-bootstrap"
+  assert_contains "$fail_inst_out" "warning: wt-bootstrap failed" "wt-add warns when @install fails"
+  if [ -L "$proj/feat-fail-inst/.envrc" ]; then
+    pass "wt-bootstrap @link creates symlink to source file"
+  else
+    fail "wt-bootstrap @link did not create symlink"
+  fi
+}
+
+test_wt_carry() {
+  carry_dir="$tmp_root/wt-carry-suite"
+  mkdir -p "$carry_dir"
+
+  (
+    cd "$carry_dir"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone --https acme/widget" >/dev/null
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --repo widget.git --no-cd --no-bootstrap main" >/dev/null
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --repo widget.git --no-cd --no-bootstrap -b feat/dest" >/dev/null
+  )
+
+  # Validation: missing --, missing paths, wrong arg count, same source/dest return exit code 2
+  rc_no_dash=0
+  ( cd "$carry_dir/widget-main" && zsh -fc "source '$repo_dir/init.zsh' && wt-carry main feat/dest README.md" >/dev/null 2>&1 ) || rc_no_dash=$?
+  assert_eq "$rc_no_dash" "2" "wt-carry rejects missing -- with exit code 2"
+
+  rc_no_paths=0
+  ( cd "$carry_dir/widget-main" && zsh -fc "source '$repo_dir/init.zsh' && wt-carry main feat/dest --" >/dev/null 2>&1 ) || rc_no_paths=$?
+  assert_eq "$rc_no_paths" "2" "wt-carry requires at least one path after -- (exit code 2)"
+
+  rc_same=0
+  ( cd "$carry_dir/widget-main" && zsh -fc "source '$repo_dir/init.zsh' && wt-carry main main -- README.md" >/dev/null 2>&1 ) || rc_same=$?
+  assert_eq "$rc_same" "2" "wt-carry rejects identical source and dest with exit code 2"
+
+  # Create a pre-existing stash that MUST NOT be touched on clean-source failure or normal carry
+  (
+    cd "$carry_dir/widget-main"
+    git config user.name "Test User"
+    git config user.email "test@example.com"
+    echo "pre-existing-stash" >> src/app.txt
+    git stash push -q -m "keep-this-stash"
+  )
+  pre_stash_sha=$(git -C "$carry_dir/widget.git" rev-parse refs/stash)
+
+  # Clean source for listed path returns 1 and does NOT touch pre-existing stash
+  rc_clean=0
+  ( cd "$carry_dir/widget-main" && zsh -fc "source '$repo_dir/init.zsh' && wt-carry main feat/dest -- README.md" >/dev/null 2>&1 ) || rc_clean=$?
+  assert_eq "$rc_clean" "1" "wt-carry fails cleanly (exit 1) when listed paths have no uncommitted changes"
+  assert_eq "$(git -C "$carry_dir/widget.git" rev-parse refs/stash)" "$pre_stash_sha" "wt-carry does not touch pre-existing stash on clean source"
+
+  # Create modified tracked file (carry), untracked file (carry), and another modified+untracked file (leave behind!)
+  echo "carried-readme" >>"$carry_dir/widget-main/README.md"
+  echo "carried-new" >"$carry_dir/widget-main/new-carry.txt"
+  echo "stay-in-source" >>"$carry_dir/widget-main/src/app.txt"
+  echo "stay-untracked" >"$carry_dir/widget-main/stay.txt"
+
+  # Dry-run previews matching changes without mutating source, dest, or stash
+  carry_dry=$(
+    cd "$carry_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-carry --dry-run main feat/dest -- README.md new-carry.txt"
+  )
+  assert_contains "$carry_dry" "Would carry changes from" "wt-carry --dry-run previews carry action"
+  assert_contains "$carry_dry" "README.md" "wt-carry --dry-run lists matched modified file"
+  assert_contains "$carry_dry" "new-carry.txt" "wt-carry --dry-run lists matched untracked file"
+  assert_contains "$carry_dry" "git stash push -u --" "wt-carry --dry-run previews stash push"
+  assert_contains "$carry_dry" "git stash pop" "wt-carry --dry-run previews stash pop"
+  if [ -f "$carry_dir/widget-main/new-carry.txt" ] && [ ! -e "$carry_dir/widget-feat-dest/new-carry.txt" ]; then
+    pass "wt-carry --dry-run makes zero changes to source and dest"
+  else
+    fail "wt-carry --dry-run modified worktrees"
+  fi
+  assert_eq "$(git -C "$carry_dir/widget.git" rev-parse refs/stash)" "$pre_stash_sha" "wt-carry --dry-run does not modify stash stack"
+
+  # Live carry moves ONLY README.md and new-carry.txt to feat/dest, leaving src/app.txt, stay.txt, and pre-existing stash intact
+  (
+    cd "$carry_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-carry main feat/dest -- README.md new-carry.txt" >/dev/null
+  )
+  assert_contains "$(cat "$carry_dir/widget-feat-dest/README.md")" "carried-readme" "wt-carry moves modified tracked file to destination"
+  assert_eq "$(cat "$carry_dir/widget-feat-dest/new-carry.txt")" "carried-new" "wt-carry moves untracked file to destination"
+  assert_not_contains "$(cat "$carry_dir/widget-main/README.md")" "carried-readme" "wt-carry cleans carried tracked file in source"
+  if [ ! -e "$carry_dir/widget-main/new-carry.txt" ]; then
+    pass "wt-carry removes carried untracked file from source"
+  else
+    fail "wt-carry left carried untracked file in source"
+  fi
+  assert_contains "$(cat "$carry_dir/widget-main/src/app.txt")" "stay-in-source" "wt-carry leaves unlisted modified file untouched in source"
+  if [ -f "$carry_dir/widget-main/stay.txt" ] && [ ! -e "$carry_dir/widget-feat-dest/stay.txt" ]; then
+    pass "wt-carry leaves unlisted untracked file untouched in source"
+  else
+    fail "wt-carry unexpectedly moved unlisted untracked file"
+  fi
+  assert_eq "$(git -C "$carry_dir/widget.git" rev-parse refs/stash)" "$pre_stash_sha" "wt-carry pops only its own stash and preserves pre-existing stash"
+
+  # Conflict test: conflicting edits in source and dest -> keeps stash and exits 1
+  (
+    cd "$carry_dir/widget-feat-dest"
+    git config user.name "Test User"
+    git config user.email "test@example.com"
+    echo "dest-conflict-line" > README.md
+    git add README.md
+    git commit -q -m "dest edit"
+  )
+  echo "source-conflict-line" >"$carry_dir/widget-main/README.md"
+  stash_count_before=$(git -C "$carry_dir/widget-main" stash list | wc -l | tr -d ' ')
+
+  conflict_rc=0
+  conflict_out=$(
+    cd "$carry_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-carry main feat/dest -- README.md 2>&1"
+  ) || conflict_rc=$?
+  assert_eq "$conflict_rc" "1" "wt-carry exits 1 on conflict in destination"
+  assert_contains "$conflict_out" "stash was kept" "wt-carry reports that stash was kept on conflict"
+  stash_count_after=$(git -C "$carry_dir/widget-main" stash list | wc -l | tr -d ' ')
+  assert_eq "$stash_count_after" "$((stash_count_before + 1))" "wt-carry keeps the stash entry on conflict"
+  top_stash_msg=$(git -C "$carry_dir/widget-main" stash list -n 1)
+  assert_contains "$top_stash_msg" "wt-carry:" "kept stash entry is at stash@{0} with wt-carry label"
 }
 
 test_install_preserves_existing_zshrc
@@ -1637,6 +2156,8 @@ test_worktree_management
 test_worktree_safety_guards
 test_zsh_completions_interactive
 test_work_statusline
+test_wt_bootstrap_and_add_integration
+test_wt_carry
 
 echo ""
 echo "Results: $passed passed, $failed failed"
