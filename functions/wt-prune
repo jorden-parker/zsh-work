@@ -5,6 +5,8 @@ setopt local_options extended_glob pipe_fail
 local do_fetch=0
 local prune_gone=0
 local prune_merged=0
+local force_unmerged=0
+local include_current=0
 local base_ref=""
 local branch_delete=""
 local dry_run=0
@@ -23,11 +25,21 @@ Prune stale git worktree administrative files, and optionally remove clean
 linked worktrees whose upstream branch is gone on the remote (--gone) or whose
 branch has been merged into the default branch (--merged).
 
+Safety guards:
+  - Always skips dirty, locked, and busy (rebase/merge/bisect/etc.) worktrees.
+  - Never removes the bare repository, main worktree, or default branch worktree.
+  - Skips the worktree containing the current directory unless --include-current is passed.
+  - Under --gone, skips branches with commits not reachable from --base (or default
+    branch) unless --force-unmerged is explicitly passed (e.g. for squash-merged PRs).
+  - Under --dry-run, performs no repository mutations (even with --fetch).
+
 Options:
   --fetch                  Fetch and prune origin before checking worktrees
   --gone                   Remove clean linked worktrees whose upstream is [gone]
   --merged                 Remove clean linked worktrees merged into --base (or default branch)
-  --base <ref>             Base ref for --merged checks (default: origin/HEAD or default branch)
+  --base <ref>             Base ref for merge/reachability checks (default: origin/HEAD or default branch)
+  --force-unmerged         Allow --gone to remove branches with commits not in --base (e.g. squash-merged)
+  --include-current        Allow removing the linked worktree containing the current directory
   -d, --delete-branch      Also delete local branches of removed worktrees (git branch -d)
   -D, --force-delete-branch
                            Also force-delete local branches of removed worktrees (git branch -D)
@@ -40,7 +52,8 @@ Examples:
   wt-prune
   wt-prune --verbose --dry-run
   wt-prune --fetch --gone --dry-run
-  wt-prune --fetch --gone -D
+  wt-prune --fetch --gone -d
+  wt-prune --fetch --gone --force-unmerged -D
   wt-prune --merged -d
 EOF
       return 0
@@ -65,6 +78,14 @@ EOF
       ;;
     --merged)
       prune_merged=1
+      shift
+      ;;
+    --force-unmerged)
+      force_unmerged=1
+      shift
+      ;;
+    --include-current)
+      include_current=1
       shift
       ;;
     --base)
@@ -145,8 +166,18 @@ if (( ${#positional} > 0 )); then
   return 2
 fi
 
-if [[ -n "$base_ref" ]] && (( ! prune_merged )); then
-  print -u2 -- "wt-prune: --base requires --merged"
+if [[ -n "$base_ref" ]] && (( ! prune_merged && ! prune_gone )); then
+  print -u2 -- "wt-prune: --base requires --merged or --gone"
+  return 2
+fi
+
+if (( force_unmerged && ! prune_gone )); then
+  print -u2 -- "wt-prune: --force-unmerged requires --gone"
+  return 2
+fi
+
+if (( include_current && ! prune_gone && ! prune_merged )); then
+  print -u2 -- "wt-prune: --include-current requires --gone or --merged"
   return 2
 fi
 
@@ -173,8 +204,15 @@ if ! _wt-common resolve-repo "$repo_arg"; then
 fi
 
 if (( do_fetch )); then
-  _wt-common ensure-fetch-refspec "$wt_common_dir" origin || return $?
-  command git -C "$wt_common_dir" fetch --prune origin || return $?
+  if (( dry_run )); then
+    if command git -C "$wt_common_dir" config --get remote.origin.url >/dev/null 2>&1; then
+      command git -C "$wt_common_dir" fetch --dry-run --prune origin || return $?
+    fi
+    print -- "Note: --dry-run does not update remote-tracking refs; run 'wt-sync' first for latest [gone] status."
+  else
+    _wt-common ensure-fetch-refspec "$wt_common_dir" origin || return $?
+    command git -C "$wt_common_dir" fetch --prune origin || return $?
+  fi
 fi
 
 local -a prune_args=()
@@ -190,13 +228,14 @@ fi
 local wt_default_ref="" wt_default_branch=""
 _wt-common default-branch "$wt_common_dir" origin || true
 
-local merge_base_ref="$base_ref"
-if (( prune_merged )); then
-  if [[ -z "$merge_base_ref" ]]; then
-    merge_base_ref="$wt_default_ref"
-  fi
-  if [[ -z "$merge_base_ref" ]] || ! command git -C "$wt_common_dir" rev-parse --verify --quiet "${merge_base_ref}^{commit}" >/dev/null 2>&1; then
-    print -u2 -- "wt-prune: invalid or unknown merge base ref: ${merge_base_ref:-<none>} (specify --base <ref>)"
+local check_base_ref="$base_ref"
+if [[ -z "$check_base_ref" ]]; then
+  check_base_ref="$wt_default_ref"
+fi
+
+if (( prune_merged || (prune_gone && ! force_unmerged) )); then
+  if [[ -z "$check_base_ref" ]] || ! command git -C "$wt_common_dir" rev-parse --verify --quiet "${check_base_ref}^{commit}" >/dev/null 2>&1; then
+    print -u2 -- "wt-prune: invalid or unknown base ref: ${check_base_ref:-<none>} (specify --base <ref>)"
     return 1
   fi
 fi
@@ -219,26 +258,51 @@ for (( i = 1; i <= ${#wt_paths}; i++ )); do
   [[ -n "$wt_default_branch" && "$wt_branch" == "$wt_default_branch" ]] && continue
   [[ ! -d "$wt_path" ]] && continue
 
+  local is_merged=0
+  if [[ -n "$check_base_ref" ]] && \
+     command git -C "$wt_common_dir" merge-base --is-ancestor "refs/heads/${wt_branch}" "${check_base_ref}^{commit}" 2>/dev/null; then
+    is_merged=1
+  fi
+
   local -a reasons=()
+  local skipped_unmerged_gone=0
   if (( prune_gone )); then
     local track=""
     track="$(command git -C "$wt_common_dir" for-each-ref --format='%(upstream:track)' "refs/heads/${wt_branch}" 2>/dev/null || true)"
     if [[ "$track" == "[gone]" ]]; then
-      reasons+=(gone)
+      if (( is_merged || force_unmerged )); then
+        reasons+=(gone)
+      else
+        skipped_unmerged_gone=1
+      fi
     fi
   fi
 
-  if (( prune_merged )); then
-    if command git -C "$wt_common_dir" merge-base --is-ancestor "refs/heads/${wt_branch}" "${merge_base_ref}^{commit}" 2>/dev/null; then
-      reasons+=("merged into ${merge_base_ref}")
-    fi
+  if (( prune_merged && is_merged )); then
+    reasons+=("merged into ${check_base_ref}")
   fi
 
-  (( ${#reasons} == 0 )) && continue
+  if (( ${#reasons} == 0 )); then
+    if (( skipped_unmerged_gone )); then
+      print -u2 -- "wt-prune: skipping unmerged [gone] worktree: $wt_path ($wt_branch — commits not in $check_base_ref; pass --force-unmerged to include)"
+    fi
+    continue
+  fi
 
   local reason_str="${(j:, :)reasons}"
+  if (( ! include_current )) && _wt-common is-inside-dir "$cwd_real" "$wt_path"; then
+    print -u2 -- "wt-prune: skipping current worktree: $wt_path ($wt_branch, $reason_str; pass --include-current to allow)"
+    continue
+  fi
+
   if [[ -n "${wt_locked[i]}" ]]; then
     print -u2 -- "wt-prune: skipping locked worktree: $wt_path ($wt_branch, $reason_str)"
+    continue
+  fi
+
+  local wt_busy_reason="" wt_busy_tag=""
+  if _wt-common is-worktree-busy "$wt_path"; then
+    print -u2 -- "wt-prune: skipping busy worktree ($wt_busy_reason): $wt_path ($wt_branch, $reason_str)"
     continue
   fi
 
@@ -250,6 +314,9 @@ for (( i = 1; i <= ${#wt_paths}; i++ )); do
   fi
 
   if (( dry_run )); then
+    if _wt-common is-inside-dir "$cwd_real" "$wt_path"; then
+      print -- "Would change directory to $wt_root_dir"
+    fi
     print -- "Would remove worktree: $wt_path ($wt_branch, $reason_str)"
     if [[ -n "$branch_delete" ]]; then
       local del_flag="-d"
@@ -277,8 +344,14 @@ for (( i = 1; i <= ${#wt_paths}; i++ )); do
   if [[ -n "$branch_delete" ]]; then
     local del_flag="-d"
     [[ "$branch_delete" == "force" ]] && del_flag="-D"
-    if command git -C "$wt_common_dir" branch "$del_flag" "$wt_branch" >/dev/null 2>&1; then
-      print -- "Deleted branch: $wt_branch"
+    local branch_sha=""
+    branch_sha="$(command git -C "$wt_common_dir" rev-parse --short "refs/heads/${wt_branch}" 2>/dev/null || true)"
+    if command git -C "$wt_common_dir" branch "$del_flag" -- "$wt_branch" >/dev/null 2>&1; then
+      if [[ -n "$branch_sha" ]]; then
+        print -- "Deleted branch: $wt_branch (was $branch_sha)"
+      else
+        print -- "Deleted branch: $wt_branch"
+      fi
     else
       if [[ "$branch_delete" == "safe" ]]; then
         print -u2 -- "wt-prune: removed worktree, but branch '$wt_branch' is not fully merged (use -D/--force-delete-branch to force)"

@@ -12,6 +12,7 @@ _arguments -S -C \
   '(--remote)--all[Fetch and prune all configured remotes]' \
   '--no-prune[Do not prune deleted remote-tracking branches]' \
   '--ff[Fast-forward clean worktrees strictly behind their upstream]' \
+  '(-n --dry-run)'{-n,--dry-run}'[Preview fetch and fast-forward actions without modifying refs or worktrees]' \
   '(-C --repo)'{-C,--repo=}'[Run against repository at path]:repository:_files -/'
 
 case "$state" in

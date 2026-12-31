@@ -18,12 +18,14 @@ Usage: wt-remove [options] <target>... [-- <git-worktree-remove-args>...]
        wt-remove [options] --current [-- <git-worktree-remove-args>...]
 
 Remove one or more linked git worktrees matched by path, branch name, or
-directory name. If your shell is currently inside a worktree being removed,
-switches back to the repository root first.
+directory name. Refuses to remove the bare repository, main worktree, or
+worktrees with uncommitted changes or in-progress git operations unless forced.
+If your shell is inside a worktree being removed, switches back to the
+repository root only after safety checks pass.
 
 Options:
   --current                Remove the linked worktree containing the current directory
-  -f, --force              Force removal of dirty worktrees (repeat to force locked worktrees)
+  -f, --force              Force removal of dirty/busy worktrees (repeat to force locked)
   -d, --delete-branch      Also delete the removed worktree's branch (git branch -d)
   -D, --force-delete-branch
                            Also force-delete the removed worktree's branch (git branch -D)
@@ -205,24 +207,38 @@ else
   done
 fi
 
-# If currently inside any target worktree, step back to the repository root first.
-local need_cd=0
-local idx
-for idx in "${target_indices[@]}"; do
-  if _wt-common is-inside-dir "$cwd_real" "${wt_paths[idx]}"; then
-    need_cd=1
-    break
-  fi
+# Count any extra -f/--force flags forwarded after --.
+local effective_force=$force_count
+local arg=""
+for arg in "${git_args[@]}"; do
+  [[ "$arg" == "-f" || "$arg" == "--force" ]] && (( effective_force++ ))
 done
 
-if (( need_cd )); then
-  if (( dry_run )); then
-    print -- "Would change directory to $wt_root_dir"
-  else
-    builtin cd -- "$wt_root_dir" || return $?
-    print -- "Changed directory to $wt_root_dir"
+# Pre-validate safety checks before mutating anything or changing $PWD.
+local idx
+for idx in "${target_indices[@]}"; do
+  local wt_path="${wt_paths[idx]}"
+
+  if [[ -n "${wt_locked[idx]}" ]] && (( effective_force < 2 )); then
+    print -u2 -- "wt-remove: worktree '$wt_path' is locked (pass -f twice to force removal)"
+    return 1
   fi
-fi
+
+  if (( effective_force == 0 )) && [[ -d "$wt_path" ]]; then
+    local wt_busy_reason="" wt_busy_tag=""
+    if _wt-common is-worktree-busy "$wt_path"; then
+      print -u2 -- "wt-remove: worktree '$wt_path' has a $wt_busy_reason (finish/abort it or pass -f/--force)"
+      return 1
+    fi
+
+    local dirty_out=""
+    dirty_out="$(command git -C "$wt_path" status --porcelain 2>/dev/null || true)"
+    if [[ -n "$dirty_out" ]]; then
+      print -u2 -- "wt-remove: worktree '$wt_path' contains modified or untracked files (pass -f/--force to discard)"
+      return 1
+    fi
+  fi
+done
 
 local -a force_args=()
 local f
@@ -236,6 +252,9 @@ for idx in "${target_indices[@]}"; do
   local wt_branch="${wt_branches[idx]}"
 
   if (( dry_run )); then
+    if _wt-common is-inside-dir "$cwd_real" "$wt_path"; then
+      print -- "Would change directory to $wt_root_dir"
+    fi
     if [[ -n "$wt_branch" ]]; then
       print -- "Would remove worktree: $wt_path ($wt_branch)"
     else
@@ -247,6 +266,12 @@ for idx in "${target_indices[@]}"; do
       print -- "Would delete branch: $wt_branch (git branch $del_flag)"
     fi
     continue
+  fi
+
+  if _wt-common is-inside-dir "$cwd_real" "$wt_path"; then
+    builtin cd -- "$wt_root_dir" || return $?
+    cwd_real="${PWD:A}"
+    print -- "Changed directory to $wt_root_dir"
   fi
 
   if ! command git -C "$wt_common_dir" worktree remove "${force_args[@]}" "${git_args[@]}" "$wt_path"; then
@@ -263,8 +288,14 @@ for idx in "${target_indices[@]}"; do
   if [[ -n "$branch_delete" && -n "$wt_branch" ]]; then
     local del_flag="-d"
     [[ "$branch_delete" == "force" ]] && del_flag="-D"
-    if command git -C "$wt_common_dir" branch "$del_flag" "$wt_branch" >/dev/null; then
-      print -- "Deleted branch: $wt_branch"
+    local branch_sha=""
+    branch_sha="$(command git -C "$wt_common_dir" rev-parse --short "refs/heads/${wt_branch}" 2>/dev/null || true)"
+    if command git -C "$wt_common_dir" branch "$del_flag" -- "$wt_branch" >/dev/null; then
+      if [[ -n "$branch_sha" ]]; then
+        print -- "Deleted branch: $wt_branch (was $branch_sha)"
+      else
+        print -- "Deleted branch: $wt_branch"
+      fi
     else
       print -u2 -- "wt-remove: removed worktree, but failed to delete branch '$wt_branch'"
       overall_rc=1

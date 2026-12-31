@@ -8,7 +8,8 @@ typeset -A opt_args
 
 _arguments -s -S -C \
   '(- *)'{-h,--help}'[Show help message]' \
-  '*'{-f,--force}'[Move worktree even if locked (repeat to force)]' \
+  '*'{-f,--force}'[Move even if locked or an operation is in progress (repeat to force)]' \
+  '(-n --dry-run)'{-n,--dry-run}'[Show what would be moved without making changes]' \
   '(-C --repo)'{-C,--repo=}'[Run against repository at path]:repository:_files -/' \
   '1:worktree:->worktree' \
   '2:new path:_files -/'

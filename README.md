@@ -133,6 +133,14 @@ gh-bare-clone owner/repo -- --filter=blob:none
 
 All `wt-*` functions work inside a bare clone created by `gh-bare-clone`, inside any linked worktree, inside a `.bare` layout, inside a standard non-bare repository, or from outside a repository by passing `-C <path>` / `--repo <path>`.
 
+Built-in safety guards across all mutating commands:
+
+- Every mutating command (`wt-add`, `wt-remove`, `wt-move`, `wt-prune`, `wt-sync`) supports `-n` / `--dry-run` with zero repository or filesystem mutations.
+- Refuses to create or move worktrees inside the bare git directory, overwrite existing paths, or remove/move the bare repository, main worktree, or default branch worktree.
+- Protects uncommitted changes, locked worktrees, and worktrees with an in-progress git operation (rebase, merge, cherry-pick, revert, or bisect).
+- `wt-prune --gone` skips branches with commits not reachable from `--base` (or default branch) unless `--force-unmerged` is explicitly passed, and skips the current worktree unless `--include-current` is passed.
+- Branch resets (`wt-add -B`) and deletions (`-d`/`-D`) print the previous commit SHA so recovery is immediate.
+
 Default worktree paths when `[path]` is omitted:
 
 - For `<repo>.git` bare clones (the `gh-bare-clone` default) or standard repos: `<parent>/<repo>-<sanitized-branch>` (e.g., `widget.git` -> `widget-main`, `widget-feat-login`)
@@ -144,10 +152,10 @@ Typical workflow:
 gh-bare-clone owner/widget
 wt-add --repo widget.git main        # creates ./widget-main and enters it
 wt-add -b feat/login                 # creates ./widget-feat-login from origin/main and enters it
-wt-list --status                     # inspect worktrees, dirty state, and ahead/behind counts
+wt-list --status                     # inspect worktrees, dirty/busy state, and ahead/behind counts
 wt-cd main                           # switch back to widget-main
 wt-sync --ff                         # fetch & prune origin and fast-forward clean behind worktrees
-wt-prune --fetch --gone -D           # clean up worktrees whose remote branches were deleted
+wt-prune --fetch --gone -d           # clean up merged worktrees whose remote branches were deleted
 ```
 
 #### `wt-add`
@@ -168,6 +176,7 @@ Options:
 - `--fetch` — fetch and prune `origin` before adding the worktree
 - `--track` / `--no-track` — control upstream tracking configuration
 - `--no-cd` — stay in the current directory instead of entering the new worktree
+- `-n`, `--dry-run` — preview the target path and action without making changes
 - `-C`, `--repo <path>` — run against the repository at `<path>`
 - `-h`, `--help` — show usage
 
@@ -196,7 +205,7 @@ wt-list [options]
 
 Options:
 
-- `-s`, `--status` — include clean/dirty state and upstream ahead/behind or `gone` status
+- `-s`, `--status` — include clean/dirty state, in-progress git operations, and upstream ahead/behind or `gone` status
 - `--paths` — print only worktree paths (excludes bare repository unless `--include-bare`)
 - `--include-bare` — include the bare repository entry with `--paths`
 - `--porcelain` — output raw `git worktree list --porcelain`
@@ -215,7 +224,7 @@ wt-remove [options] --current [-- <git-worktree-remove-args>...]
 Options:
 
 - `--current` — remove the linked worktree containing the current directory
-- `-f`, `--force` — force removal of dirty worktrees (repeat to force locked worktrees)
+- `-f`, `--force` — force removal of dirty/busy worktrees (repeat to force locked worktrees)
 - `-d`, `--delete-branch` — also delete the worktree's local branch (`git branch -d`)
 - `-D`, `--force-delete-branch` — also force-delete the worktree's local branch (`git branch -D`)
 - `-n`, `--dry-run` — preview what would be removed without making changes
@@ -232,13 +241,14 @@ wt-move [options] <target> <new-path> [-- <git-worktree-move-args>...]
 
 Options:
 
-- `-f`, `--force` — move even if locked (repeat to force)
+- `-f`, `--force` — move even if locked or an operation is in progress (repeat to force)
+- `-n`, `--dry-run` — preview without making changes
 - `-C`, `--repo <path>` — run against the repository at `<path>`
 - `-h`, `--help` — show usage
 
 #### `wt-prune`
 
-Prune stale worktree metadata (`git worktree prune`), and optionally remove clean linked worktrees whose upstream branch is gone on the remote (`--gone`) or merged into `--base` (`--merged`). Dirty and locked worktrees are never auto-removed.
+Prune stale worktree metadata (`git worktree prune`), and optionally remove clean linked worktrees whose upstream branch is gone on the remote (`--gone`) or merged into `--base` (`--merged`). Dirty, locked, busy, and current worktrees are skipped by default, and `--gone` skips unmerged branches unless `--force-unmerged` is passed.
 
 ```zsh
 wt-prune [options] [-- <git-worktree-prune-args>...]
@@ -249,17 +259,19 @@ Options:
 - `--fetch` — fetch and prune `origin` before checking worktrees
 - `--gone` — remove clean linked worktrees whose upstream tracking branch is `[gone]`
 - `--merged` — remove clean linked worktrees merged into `--base` (or default branch)
-- `--base <ref>` — base ref for `--merged` checks (defaults to `origin/HEAD` or default branch)
+- `--base <ref>` — base ref for merge/reachability checks (defaults to `origin/HEAD` or default branch)
+- `--force-unmerged` — allow `--gone` to remove branches with commits not in `--base` (e.g., squash-merged PRs)
+- `--include-current` — allow removing the linked worktree containing the current directory
 - `-d`, `--delete-branch` — delete local branches of removed worktrees (`git branch -d`)
 - `-D`, `--force-delete-branch` — force-delete local branches of removed worktrees (`git branch -D`)
-- `-n`, `--dry-run` — preview without making changes
+- `-n`, `--dry-run` — preview without making changes (no ref or worktree mutations)
 - `-v`, `--verbose` — show verbose prune output
 - `-C`, `--repo <path>` — run against the repository at `<path>`
 - `-h`, `--help` — show usage
 
 #### `wt-sync`
 
-Fetch and prune remote-tracking refs (automatically configuring `remote.<name>.fetch` on bare repositories when missing, consistent with `gh-bare-clone`), and optionally fast-forward clean worktrees that are strictly behind their upstream.
+Fetch and prune remote-tracking refs (automatically configuring `remote.<name>.fetch` on bare repositories when missing, consistent with `gh-bare-clone`), and optionally fast-forward clean, unlocked, non-busy worktrees that are strictly behind their upstream.
 
 ```zsh
 wt-sync [options] [-- <git-fetch-args>...]
@@ -271,6 +283,7 @@ Options:
 - `--all` — fetch and prune all configured remotes
 - `--no-prune` — do not prune deleted remote-tracking branches
 - `--ff` — fast-forward clean worktrees strictly behind their upstream
+- `-n`, `--dry-run` — preview fetch and fast-forward actions without modifying refs or worktrees
 - `-C`, `--repo <path>` — run against the repository at `<path>`
 - `-h`, `--help` — show usage
 

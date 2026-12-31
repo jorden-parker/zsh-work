@@ -11,7 +11,9 @@ _arguments -s -S -C \
   '--fetch[Fetch and prune origin before checking worktrees]' \
   '--gone[Remove clean linked worktrees whose upstream is gone]' \
   '--merged[Remove clean linked worktrees merged into --base or default branch]' \
-  '--base=[Base ref for --merged checks]:ref:->refs' \
+  '--base=[Base ref for merge/reachability checks]:ref:->refs' \
+  '--force-unmerged[Allow --gone to remove branches with commits not in --base]' \
+  '--include-current[Allow removing the linked worktree containing the current directory]' \
   '(-d --delete-branch -D --force-delete-branch)'{-d,--delete-branch}'[Also delete local branches of removed worktrees (git branch -d)]' \
   '(-d --delete-branch -D --force-delete-branch)'{-D,--force-delete-branch}'[Also force-delete local branches of removed worktrees (git branch -D)]' \
   '(-n --dry-run)'{-n,--dry-run}'[Report what would be pruned or removed without making changes]' \

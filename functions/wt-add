@@ -8,6 +8,7 @@ local detach=0
 local do_fetch=0
 local track_mode=""
 local do_cd=1
+local dry_run=0
 local repo_arg=""
 local -a positional=()
 local -a git_args=()
@@ -33,6 +34,7 @@ Options:
   --track            Configure upstream tracking for the branch
   --no-track         Do not configure upstream tracking for the branch
   --no-cd            Stay in the current directory instead of entering the new worktree
+  -n, --dry-run      Preview the worktree path and branch action without making changes
   -C, --repo <path>  Run against the repository at <path>
   -h, --help         Show this help message
 
@@ -42,6 +44,7 @@ Examples:
   wt-add -b feat/new-api
   wt-add -b hotfix/123 --base origin/release
   wt-add --repo widget.git main
+  wt-add --dry-run -b feat/preview
   wt-add --detach v1.2.0
   wt-add --no-cd feat/login ../custom-dir -- --lock
 EOF
@@ -54,6 +57,16 @@ EOF
       fi
       create_mode="new"
       shift
+      ;;
+    -[bBn](#c2,))
+      local chars="${1#-}"
+      shift
+      local -a expanded=()
+      local idx
+      for (( idx = 1; idx <= ${#chars}; idx++ )); do
+        expanded+=("-${chars[idx]}")
+      done
+      set -- "${expanded[@]}" "$@"
       ;;
     -B|--force-new)
       if [[ "$create_mode" == "new" ]]; then
@@ -105,6 +118,10 @@ EOF
       ;;
     --no-cd)
       do_cd=0
+      shift
+      ;;
+    -n|--dry-run)
+      dry_run=1
       shift
       ;;
     -C|--repo)
@@ -185,18 +202,27 @@ if ! _wt-common resolve-repo "$repo_arg"; then
 fi
 
 if (( do_fetch )); then
-  _wt-common ensure-fetch-refspec "$wt_common_dir" origin || return $?
-  command git -C "$wt_common_dir" fetch --prune origin || return $?
+  if (( dry_run )); then
+    if command git -C "$wt_common_dir" config --get remote.origin.url >/dev/null 2>&1; then
+      command git -C "$wt_common_dir" fetch --dry-run --prune origin || return $?
+    fi
+  else
+    _wt-common ensure-fetch-refspec "$wt_common_dir" origin || return $?
+    command git -C "$wt_common_dir" fetch --prune origin || return $?
+  fi
 fi
 
 local target="${positional[2]:-}"
+local target_explicit=0
 if [[ -n "$target" ]]; then
   target="${target:a}"
+  target_explicit=1
 fi
 
 local REPLY=""
 local wt_default_ref="" wt_default_branch=""
 local display_ref=""
+local -a wt_paths=() wt_heads=() wt_branches=() wt_bare=() wt_detached=() wt_locked=() wt_prunable=()
 
 if (( detach )); then
   local commit_ish="${positional[1]:-}"
@@ -219,13 +245,24 @@ if (( detach )); then
     target="${wt_base_dir}/${wt_prefix}detached-${short_sha}"
   fi
 
+  if _wt-common is-inside-dir "$target" "$wt_common_dir"; then
+    print -u2 -- "wt-add: refusing to create worktree inside git directory '$wt_common_dir'"
+    return 1
+  fi
+
   if [[ -e "$target" ]]; then
     print -u2 -- "wt-add: destination path '$target' already exists"
     return 1
   fi
 
-  command git -C "$wt_common_dir" worktree add --detach "${git_args[@]}" "$target" "$commit_ish" || return $?
   display_ref="detached at $short_sha"
+  if (( dry_run )); then
+    print -- "Would create worktree at $target ($display_ref)"
+    (( do_cd )) && print -- "Would change directory to $target"
+    return 0
+  fi
+
+  command git -C "$wt_common_dir" worktree add --detach "${git_args[@]}" "$target" "$commit_ish" || return $?
 elif [[ -n "$create_mode" ]]; then
   local branch="${positional[1]}"
   if ! command git -C "$wt_common_dir" check-ref-format --branch "$branch" >/dev/null 2>&1; then
@@ -233,10 +270,31 @@ elif [[ -n "$create_mode" ]]; then
     return 2
   fi
 
-  if [[ "$create_mode" == "new" ]] && \
-     command git -C "$wt_common_dir" show-ref --verify --quiet "refs/heads/${branch}"; then
-    print -u2 -- "wt-add: branch '$branch' already exists (use 'wt-add $branch' or -B/--force-new)"
-    return 1
+  local existing_sha=""
+  if command git -C "$wt_common_dir" show-ref --verify --quiet "refs/heads/${branch}"; then
+    if [[ "$create_mode" == "new" ]]; then
+      print -u2 -- "wt-add: branch '$branch' already exists (use 'wt-add $branch' or -B/--force-new)"
+      return 1
+    fi
+    existing_sha="$(command git -C "$wt_common_dir" rev-parse --short "refs/heads/${branch}" 2>/dev/null || true)"
+  fi
+
+  # Prevent -B from resetting a branch currently checked out in another worktree.
+  local has_force_arg=0
+  local arg=""
+  for arg in "${git_args[@]}"; do
+    [[ "$arg" == "-f" || "$arg" == "--force" ]] && has_force_arg=1
+  done
+  if (( ! has_force_arg )); then
+    _wt-common list-worktrees "$wt_common_dir"
+    local i
+    for (( i = 1; i <= ${#wt_paths}; i++ )); do
+      if (( ! wt_bare[i] )) && [[ "${wt_branches[i]}" == "$branch" ]]; then
+        print -u2 -- "wt-add: branch '$branch' is already checked out at ${wt_paths[i]}"
+        print -u2 -- "Use 'wt-cd $branch' to switch to it."
+        return 1
+      fi
+    done
   fi
 
   local start_point="$base_ref"
@@ -255,6 +313,15 @@ elif [[ -n "$create_mode" ]]; then
   if [[ -z "$target" ]]; then
     _wt-common sanitize-branch "$branch"
     target="${wt_base_dir}/${wt_prefix}${REPLY}"
+    if [[ "${target:h:A}" != "${wt_base_dir:A}" ]]; then
+      print -u2 -- "wt-add: computed worktree path escapes repository base directory: $target"
+      return 1
+    fi
+  fi
+
+  if _wt-common is-inside-dir "$target" "$wt_common_dir"; then
+    print -u2 -- "wt-add: refusing to create worktree inside git directory '$wt_common_dir'"
+    return 1
   fi
 
   if [[ -e "$target" ]]; then
@@ -273,10 +340,27 @@ elif [[ -n "$create_mode" ]]; then
   local create_flag="-b"
   [[ "$create_mode" == "force" ]] && create_flag="-B"
 
-  command git -C "$wt_common_dir" worktree add "${track_args[@]}" "${git_args[@]}" "$create_flag" "$branch" "$target" "$start_point" || return $?
   display_ref="$branch from $start_point"
+  if (( dry_run )); then
+    if [[ -n "$existing_sha" ]]; then
+      print -- "Would reset existing branch '$branch' (was $existing_sha) to $start_point"
+    fi
+    print -- "Would create worktree at $target ($display_ref)"
+    (( do_cd )) && print -- "Would change directory to $target"
+    return 0
+  fi
+
+  if [[ -n "$existing_sha" ]]; then
+    print -- "Resetting branch '$branch' (was $existing_sha) to $start_point"
+  fi
+  command git -C "$wt_common_dir" worktree add "${track_args[@]}" "${git_args[@]}" "$create_flag" "$branch" "$target" "$start_point" || return $?
 else
   local spec="${positional[1]}"
+  if [[ "$spec" == -* ]]; then
+    print -u2 -- "wt-add: invalid branch name: $spec"
+    return 2
+  fi
+
   local local_branch=""
   local found_remote=""
   local has_local=0
@@ -337,7 +421,6 @@ else
   done
 
   if (( ! has_force_arg )); then
-    local -a wt_paths=() wt_heads=() wt_branches=() wt_bare=() wt_detached=() wt_locked=() wt_prunable=()
     _wt-common list-worktrees "$wt_common_dir"
     local i
     for (( i = 1; i <= ${#wt_paths}; i++ )); do
@@ -352,6 +435,15 @@ else
   if [[ -z "$target" ]]; then
     _wt-common sanitize-branch "$local_branch"
     target="${wt_base_dir}/${wt_prefix}${REPLY}"
+    if [[ "${target:h:A}" != "${wt_base_dir:A}" ]]; then
+      print -u2 -- "wt-add: computed worktree path escapes repository base directory: $target"
+      return 1
+    fi
+  fi
+
+  if _wt-common is-inside-dir "$target" "$wt_common_dir"; then
+    print -u2 -- "wt-add: refusing to create worktree inside git directory '$wt_common_dir'"
+    return 1
   fi
 
   if [[ -e "$target" ]]; then
@@ -360,6 +452,13 @@ else
   fi
 
   if (( has_local )); then
+    display_ref="$local_branch"
+    if (( dry_run )); then
+      print -- "Would create worktree at $target ($display_ref)"
+      (( do_cd )) && print -- "Would change directory to $target"
+      return 0
+    fi
+
     command git -C "$wt_common_dir" worktree add "${git_args[@]}" "$target" "$local_branch" || return $?
     # For bare clones (e.g. from gh-bare-clone), wire up origin/<branch> upstream if unset.
     if [[ "$track_mode" != "no-track" ]]; then
@@ -368,12 +467,17 @@ else
         command git -C "$target" branch --set-upstream-to="origin/${local_branch}" "$local_branch" >/dev/null 2>&1 || true
       fi
     fi
-    display_ref="$local_branch"
   else
     local -a track_args=(--track)
     [[ "$track_mode" == "no-track" ]] && track_args=(--no-track)
-    command git -C "$wt_common_dir" worktree add "${track_args[@]}" "${git_args[@]}" -b "$local_branch" "$target" "${found_remote}/${local_branch}" || return $?
     display_ref="$local_branch tracking ${found_remote}/${local_branch}"
+    if (( dry_run )); then
+      print -- "Would create worktree at $target ($display_ref)"
+      (( do_cd )) && print -- "Would change directory to $target"
+      return 0
+    fi
+
+    command git -C "$wt_common_dir" worktree add "${track_args[@]}" "${git_args[@]}" -b "$local_branch" "$target" "${found_remote}/${local_branch}" || return $?
   fi
 fi
 

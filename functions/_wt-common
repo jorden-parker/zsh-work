@@ -279,6 +279,46 @@ case "$action" in
     return $?
     ;;
 
+  is-worktree-busy)
+    # Checks whether a linked/non-bare worktree has an in-progress git operation.
+    # Populates caller-scoped: wt_busy_reason, wt_busy_tag.
+    # Returns 0 if busy, 1 if not busy.
+    local wt_path="$1"
+    wt_busy_reason=""
+    wt_busy_tag=""
+    [[ -d "$wt_path" ]] || return 1
+
+    local wt_git_dir=""
+    wt_git_dir="$(command git -C "$wt_path" rev-parse --git-dir 2>/dev/null)" || return 1
+    if [[ "$wt_git_dir" != /* ]]; then
+      wt_git_dir="${wt_path:A}/${wt_git_dir}"
+    fi
+    wt_git_dir="${wt_git_dir:A}"
+
+    if [[ -d "$wt_git_dir/rebase-merge" || -d "$wt_git_dir/rebase-apply" || -f "$wt_git_dir/REBASE_HEAD" ]]; then
+      wt_busy_reason="rebase in progress"
+      wt_busy_tag="rebasing"
+      return 0
+    elif [[ -f "$wt_git_dir/MERGE_HEAD" ]]; then
+      wt_busy_reason="merge in progress"
+      wt_busy_tag="merging"
+      return 0
+    elif [[ -f "$wt_git_dir/CHERRY_PICK_HEAD" ]]; then
+      wt_busy_reason="cherry-pick in progress"
+      wt_busy_tag="cherry-picking"
+      return 0
+    elif [[ -f "$wt_git_dir/REVERT_HEAD" ]]; then
+      wt_busy_reason="revert in progress"
+      wt_busy_tag="reverting"
+      return 0
+    elif [[ -f "$wt_git_dir/BISECT_LOG" ]]; then
+      wt_busy_reason="bisect in progress"
+      wt_busy_tag="bisecting"
+      return 0
+    fi
+    return 1
+    ;;
+
   *)
     print -u2 -- "_wt-common: unknown action: $action"
     return 2

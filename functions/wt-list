@@ -184,6 +184,11 @@ for (( i = 1; i <= ${#wt_paths}; i++ )); do
       item_tags+=(clean)
     fi
 
+    local wt_busy_reason="" wt_busy_tag=""
+    if _wt-common is-worktree-busy "${wt_paths[i]}"; then
+      item_tags+=("$wt_busy_tag")
+    fi
+
     if [[ -n "${wt_branches[i]}" ]]; then
       local track=""
       track="$(command git -C "$wt_common_dir" for-each-ref --format='%(upstream:track)' "refs/heads/${wt_branches[i]}" 2>/dev/null || true)"

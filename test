@@ -731,26 +731,66 @@ test_worktree_management() {
   echo "uncommitted" >"$wt_dir/widget-feat-gone-dirty/dirty.txt"
   git -C "$remotes_dir/acme/widget.git" branch -D feat/gone-dirty >/dev/null 2>&1
 
-  prune_dry=$(
+  prune_dry_fetch=$(
     cd "$wt_dir/widget-main"
     GIT_CONFIG_COUNT=1 \
     GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
     GIT_CONFIG_VALUE_0="https://github.com/" \
-    zsh -fc "source '$repo_dir/init.zsh' && wt-prune --fetch --gone --dry-run -D 2>&1"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-prune --fetch --gone --dry-run 2>&1"
   )
-  assert_contains "$prune_dry" "Would remove worktree" "wt-prune --fetch --gone --dry-run previews gone removal"
+  assert_contains "$prune_dry_fetch" "--dry-run does not update remote-tracking refs" "wt-prune --fetch --dry-run warns that remote refs are not updated"
+  if git -C "$wt_dir/widget.git" show-ref --verify --quiet refs/remotes/origin/feat/gone-dirty; then
+    pass "wt-prune --fetch --dry-run does not mutate remote-tracking refs"
+  else
+    fail "wt-prune --fetch --dry-run unexpectedly mutated remote-tracking refs"
+  fi
+
+  # Sync remote refs, then verify --gone skips unmerged branches by default
+  (
+    cd "$wt_dir/widget-main"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && wt-sync" >/dev/null
+  )
+
+  prune_unmerged=$(
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-prune --gone --dry-run 2>&1"
+  )
+  assert_contains "$prune_unmerged" "skipping unmerged [gone] worktree" "wt-prune --gone skips unmerged branches by default"
+
+  # With --force-unmerged, dry-run previews clean unmerged gone worktree and skips dirty one
+  prune_dry=$(
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-prune --gone --force-unmerged --dry-run -D 2>&1"
+  )
+  assert_contains "$prune_dry" "Would remove worktree" "wt-prune --gone --force-unmerged --dry-run previews gone removal"
   assert_contains "$prune_dry" "skipping dirty worktree" "wt-prune --gone skips dirty worktree"
 
-  # Run actual wt-prune --gone -D from inside the clean gone worktree (must cd out first!)
-  prune_pwd=$(
+  # From inside the gone worktree, wt-prune skips current worktree unless --include-current is given
+  prune_skip_cur=$(
     cd "$wt_dir/widget-feat-remote-only"
-    zsh -fc "source '$repo_dir/init.zsh' && wt-prune --gone -D >/dev/null 2>&1 && pwd -P"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-prune --gone --force-unmerged -D 2>&1"
   )
-  assert_eq "$prune_pwd" "$wt_dir_real/widget.git" "wt-prune --gone cds out when removing current worktree"
-  if [ ! -e "$wt_dir/widget-feat-remote-only" ] && ! git -C "$wt_dir/widget.git" show-ref --verify --quiet refs/heads/feat/remote-only; then
-    pass "wt-prune --gone -D removes clean gone worktree and deletes local branch"
+  assert_contains "$prune_skip_cur" "skipping current worktree" "wt-prune skips current worktree without --include-current"
+  if [ -d "$wt_dir/widget-feat-remote-only" ]; then
+    pass "wt-prune leaves current worktree intact without --include-current"
   else
-    fail "wt-prune --gone -D did not remove gone worktree and branch"
+    fail "wt-prune unexpectedly removed current worktree"
+  fi
+
+  # With --include-current, wt-prune cds out, removes worktree, and deletes branch printing previous SHA
+  prune_cur_out=$(
+    cd "$wt_dir/widget-feat-remote-only"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-prune --gone --force-unmerged --include-current -D 2>&1 && print -- \"PWD:\$(pwd -P)\""
+  )
+  assert_contains "$prune_cur_out" "Deleted branch: feat/remote-only (was " "wt-prune -D prints previous commit SHA when deleting branch"
+  assert_contains "$prune_cur_out" "PWD:$wt_dir_real/widget.git" "wt-prune --include-current cds out when removing current worktree"
+  if [ ! -e "$wt_dir/widget-feat-remote-only" ] && ! git -C "$wt_dir/widget.git" show-ref --verify --quiet refs/heads/feat/remote-only; then
+    pass "wt-prune --gone --force-unmerged --include-current -D removes worktree and branch"
+  else
+    fail "wt-prune --gone --force-unmerged --include-current -D did not remove worktree and branch"
   fi
   if [ -d "$wt_dir/widget-feat-gone-dirty" ]; then
     pass "wt-prune --gone leaves dirty gone worktree intact"
@@ -758,10 +798,23 @@ test_worktree_management() {
     fail "wt-prune --gone unexpectedly deleted dirty worktree"
   fi
 
-  # 3) Test wt-prune --merged -d (removes merged feature worktree, preserves main)
+  # 3) Test wt-prune --merged -d (skips current worktree, removes other merged worktree, preserves main)
   (
     cd "$wt_dir/widget-main"
     zsh -fc "source '$repo_dir/init.zsh' && wt-add --no-cd -b feat/already-merged" >/dev/null
+  )
+  merged_self_skip=$(
+    cd "$wt_dir/widget-feat-already-merged"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-prune --merged -d 2>&1"
+  )
+  assert_contains "$merged_self_skip" "skipping current worktree" "wt-prune --merged skips current worktree to prevent self-removal"
+  if [ -d "$wt_dir/widget-feat-already-merged" ]; then
+    pass "wt-prune --merged leaves freshly created current worktree intact"
+  else
+    fail "wt-prune --merged removed current worktree"
+  fi
+  (
+    cd "$wt_dir/widget-main"
     zsh -fc "source '$repo_dir/init.zsh' && wt-prune --merged -d" >/dev/null
   )
   if [ ! -e "$wt_dir/widget-feat-already-merged" ] && [ -d "$wt_dir/widget-main" ]; then
@@ -815,6 +868,172 @@ test_worktree_management() {
   else
     pass "wt-remove refuses removing main worktree of non-bare repo"
   fi
+}
+
+# ---------------------------------------------------------------------------
+# 4b. Worktree safety guard tests (dry-run, git-dir protection, busy/locked, etc.)
+# ---------------------------------------------------------------------------
+
+test_worktree_safety_guards() {
+  safe_dir="$tmp_root/wt-safety"
+  mkdir -p "$safe_dir"
+  safe_dir_real=$(CDPATH= cd -- "$safe_dir" && pwd -P)
+
+  (
+    cd "$safe_dir"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone --https acme/widget" >/dev/null
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --repo widget.git --no-cd main" >/dev/null
+  )
+
+  # wt-add --dry-run does not create directory or branch
+  add_dry=$(
+    cd "$safe_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --dry-run -b feat/dry-only"
+  )
+  assert_contains "$add_dry" "Would create worktree at $safe_dir_real/widget-feat-dry-only" "wt-add --dry-run previews target path"
+  if [ ! -e "$safe_dir/widget-feat-dry-only" ] && ! git -C "$safe_dir/widget.git" show-ref --verify --quiet refs/heads/feat/dry-only; then
+    pass "wt-add --dry-run makes no filesystem or branch changes"
+  else
+    fail "wt-add --dry-run modified repo state"
+  fi
+
+  # wt-add refuses creating a worktree inside the bare git directory
+  inside_err=$(
+    cd "$safe_dir/widget.git"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add -b feat/bad ./inside-bare 2>&1" || true
+  )
+  assert_contains "$inside_err" "refusing to create worktree inside git directory" "wt-add refuses creating worktree inside bare git dir"
+
+  # wt-move --dry-run previews without moving, and refuses moving inside bare git dir
+  (
+    cd "$safe_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --no-cd -b feat/guard" >/dev/null
+  )
+  mv_dry=$(
+    cd "$safe_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-move --dry-run feat/guard '$safe_dir/widget-guard-moved'"
+  )
+  assert_contains "$mv_dry" "Would move worktree" "wt-move --dry-run previews move"
+  if [ -d "$safe_dir/widget-feat-guard" ] && [ ! -e "$safe_dir/widget-guard-moved" ]; then
+    pass "wt-move --dry-run does not move worktree"
+  else
+    fail "wt-move --dry-run unexpectedly moved worktree"
+  fi
+
+  mv_inside_err=$(
+    cd "$safe_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-move feat/guard '$safe_dir/widget.git/bad-move' 2>&1" || true
+  )
+  assert_contains "$mv_inside_err" "refusing to move worktree inside git directory" "wt-move refuses moving worktree inside bare git dir"
+
+  # wt-remove --current on dirty worktree fails and preserves PWD (does not strand user)
+  echo "dirty" >"$safe_dir/widget-feat-guard/untracked.txt"
+  dirty_cur_pwd=$(
+    cd "$safe_dir/widget-feat-guard"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-remove --current >/dev/null 2>&1; pwd -P"
+  )
+  assert_eq "$dirty_cur_pwd" "$safe_dir_real/widget-feat-guard" "wt-remove --current on dirty worktree fails without stranding PWD"
+  rm -f "$safe_dir/widget-feat-guard/untracked.txt"
+
+  # Simulate an in-progress git operation (clean working tree, BISECT_LOG present)
+  guard_git_dir=$(git -C "$safe_dir/widget-feat-guard" rev-parse --git-dir)
+  touch "$guard_git_dir/BISECT_LOG"
+
+  busy_list=$(
+    cd "$safe_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-list --status"
+  )
+  assert_contains "$busy_list" "bisecting" "wt-list --status surfaces in-progress git operations"
+
+  busy_rm_err=$(
+    cd "$safe_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-remove feat/guard 2>&1" || true
+  )
+  assert_contains "$busy_rm_err" "bisect in progress" "wt-remove refuses busy worktree without -f"
+
+  busy_mv_err=$(
+    cd "$safe_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-move feat/guard '$safe_dir/widget-guard-moved' 2>&1" || true
+  )
+  assert_contains "$busy_mv_err" "bisect in progress" "wt-move refuses busy worktree without -f"
+
+  busy_prune=$(
+    cd "$safe_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-prune --merged 2>&1"
+  )
+  assert_contains "$busy_prune" "skipping busy worktree" "wt-prune skips worktree with in-progress git operation"
+  if [ -d "$safe_dir/widget-feat-guard" ]; then
+    pass "wt-prune leaves busy worktree intact"
+  else
+    fail "wt-prune removed busy worktree"
+  fi
+  rm -f "$guard_git_dir/BISECT_LOG"
+
+  # wt-sync --dry-run does not configure missing fetch refspec or mutate refs/worktrees
+  dry_bare="$safe_dir/dry-plain.git"
+  git clone --bare "$remotes_dir/acme/widget.git" "$dry_bare" >/dev/null 2>&1
+  sync_dry=$(
+    cd "$dry_bare"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-sync --dry-run --ff"
+  )
+  assert_contains "$sync_dry" "Would configure remote.origin.fetch" "wt-sync --dry-run previews missing refspec configuration"
+  if git -C "$dry_bare" config --get remote.origin.fetch >/dev/null 2>&1; then
+    fail "wt-sync --dry-run unexpectedly modified remote.origin.fetch"
+  else
+    pass "wt-sync --dry-run leaves remote.origin.fetch untouched"
+  fi
+
+  # wt-sync --ff skips locked worktrees
+  git -C "$safe_dir/widget-main" branch --set-upstream-to=origin/main main >/dev/null 2>&1
+  git -C "$safe_dir/widget.git" worktree lock --reason "pinned" "$safe_dir/widget-main" >/dev/null 2>&1
+  echo "extra-upstream" >>"$src_repo/README.md"
+  git -C "$src_repo" add README.md
+  git -C "$src_repo" commit -m "extra upstream" >/dev/null 2>&1
+  git -C "$src_repo" push "$remotes_dir/acme/widget.git" main >/dev/null 2>&1
+  before_locked_sha=$(git -C "$safe_dir/widget-main" rev-parse HEAD)
+
+  locked_sync_out=$(
+    cd "$safe_dir/widget-main"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && wt-sync --ff"
+  )
+  assert_contains "$locked_sync_out" "Skipped locked worktree main" "wt-sync --ff skips locked worktrees"
+  after_locked_sha=$(git -C "$safe_dir/widget-main" rev-parse HEAD)
+  assert_eq "$after_locked_sha" "$before_locked_sha" "wt-sync --ff leaves locked worktree HEAD unchanged"
+  git -C "$safe_dir/widget.git" worktree unlock "$safe_dir/widget-main" >/dev/null 2>&1
+
+  # wt-sync --dry-run --ff previews fast-forward without advancing HEAD
+  ff_dry_out=$(
+    cd "$safe_dir/widget-main"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && wt-sync --dry-run --ff"
+  )
+  assert_contains "$ff_dry_out" "Would fast-forward main" "wt-sync --dry-run --ff previews fast-forward"
+  after_dry_sha=$(git -C "$safe_dir/widget-main" rev-parse HEAD)
+  assert_eq "$after_dry_sha" "$before_locked_sha" "wt-sync --dry-run --ff does not advance HEAD"
+
+  # wt-add -B prints previous SHA when resetting an existing branch and refuses if checked out
+  reset_checked_err=$(
+    cd "$safe_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add -B feat/guard '$safe_dir/widget-guard-2' 2>&1" || true
+  )
+  assert_contains "$reset_checked_err" "already checked out" "wt-add -B refuses resetting a branch checked out in another worktree"
+  (
+    cd "$safe_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-remove feat/guard" >/dev/null
+  )
+  reset_out=$(
+    cd "$safe_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --no-cd -B feat/guard"
+  )
+  assert_contains "$reset_out" "Resetting branch 'feat/guard' (was " "wt-add -B prints previous commit SHA when resetting branch"
 }
 
 # ---------------------------------------------------------------------------
@@ -953,6 +1172,7 @@ EOF
   assert_contains "$wt_add_opts" "--detach" "completion: wt-add offers --detach"
   assert_contains "$wt_add_opts" "--fetch" "completion: wt-add offers --fetch"
   assert_contains "$wt_add_opts" "--no-cd" "completion: wt-add offers --no-cd"
+  assert_contains "$wt_add_opts" "--dry-run" "completion: wt-add offers --dry-run"
   assert_contains "$wt_add_opts" "--repo" "completion: wt-add offers --repo"
   assert_eq "$(get_case "wt_add_help")" "" "completion: wt-add --help excludes other options"
   assert_contains "$(get_case "wt_add_branch")" "feat/alpha" "completion: wt-add --repo completes repository branches"
@@ -984,6 +1204,7 @@ EOF
   wt_mv_opts=$(get_case "wt_mv_opts")
   assert_contains "$wt_mv_opts" "--help" "completion: wt-move offers --help"
   assert_contains "$wt_mv_opts" "--force" "completion: wt-move offers --force"
+  assert_contains "$wt_mv_opts" "--dry-run" "completion: wt-move offers --dry-run"
   assert_contains "$(get_case "wt_mv_wt")" "feat/alpha" "completion: wt-move completes worktrees"
 
   wt_prune_opts=$(get_case "wt_prune_opts")
@@ -991,6 +1212,8 @@ EOF
   assert_contains "$wt_prune_opts" "--fetch" "completion: wt-prune offers --fetch"
   assert_contains "$wt_prune_opts" "--gone" "completion: wt-prune offers --gone"
   assert_contains "$wt_prune_opts" "--merged" "completion: wt-prune offers --merged"
+  assert_contains "$wt_prune_opts" "--force-unmerged" "completion: wt-prune offers --force-unmerged"
+  assert_contains "$wt_prune_opts" "--include-current" "completion: wt-prune offers --include-current"
   assert_contains "$wt_prune_opts" "--dry-run" "completion: wt-prune offers --dry-run"
 
   wt_sync_opts=$(get_case "wt_sync_opts")
@@ -998,6 +1221,7 @@ EOF
   assert_contains "$wt_sync_opts" "--remote" "completion: wt-sync offers --remote"
   assert_contains "$wt_sync_opts" "--all" "completion: wt-sync offers --all"
   assert_contains "$wt_sync_opts" "--ff" "completion: wt-sync offers --ff"
+  assert_contains "$wt_sync_opts" "--dry-run" "completion: wt-sync offers --dry-run"
   assert_contains "$(get_case "wt_sync_rem")" "origin" "completion: wt-sync --remote completes git remotes"
 
   sl_cmds=$(get_case "sl_cmds")
@@ -1410,6 +1634,7 @@ test_loader_non_override_and_hygiene
 test_every_function_has_help_syntax_and_completion
 test_gh_bare_clone
 test_worktree_management
+test_worktree_safety_guards
 test_zsh_completions_interactive
 test_work_statusline
 

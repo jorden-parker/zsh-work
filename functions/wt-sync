@@ -7,6 +7,7 @@ local remote_explicit=0
 local fetch_all=0
 local prune=1
 local do_ff=0
+local dry_run=0
 local repo_arg=""
 local -a positional=()
 local -a git_args=()
@@ -19,20 +20,22 @@ Usage: wt-sync [options] [-- <git-fetch-args>...]
 
 Fetch and prune remote-tracking branches for the repository, ensuring
 remote.<name>.fetch is configured for bare repositories (consistent with
-gh-bare-clone). Optionally fast-forward clean worktrees that are behind
-their upstream.
+gh-bare-clone). Optionally fast-forward clean, unlocked, non-busy worktrees
+that are strictly behind their upstream.
 
 Options:
   --remote <name>    Remote to fetch (default: origin)
   --all              Fetch and prune all configured remotes
   --no-prune         Do not prune deleted remote-tracking branches
   --ff               Fast-forward clean worktrees strictly behind their upstream
+  -n, --dry-run      Preview fetch and fast-forward actions without modifying refs or worktrees
   -C, --repo <path>  Run against the repository at <path>
   -h, --help         Show this help message
 
 Examples:
   wt-sync
   wt-sync --ff
+  wt-sync --dry-run --ff
   wt-sync --all
   wt-sync --remote upstream
   wt-sync --repo widget.git --ff
@@ -67,6 +70,10 @@ EOF
       ;;
     --ff)
       do_ff=1
+      shift
+      ;;
+    -n|--dry-run)
+      dry_run=1
       shift
       ;;
     -C|--repo)
@@ -131,25 +138,46 @@ fi
 
 local -a fetch_args=()
 (( prune )) && fetch_args+=(--prune)
+(( dry_run )) && fetch_args+=(--dry-run)
 
 if (( fetch_all )); then
   local -a remotes=("${(@f)$(command git -C "$wt_common_dir" remote 2>/dev/null)}")
   local r=""
   for r in "${remotes[@]}"; do
     [[ -z "$r" ]] && continue
-    _wt-common ensure-fetch-refspec "$wt_common_dir" "$r" || return $?
+    if (( dry_run )); then
+      if ! command git -C "$wt_common_dir" config --get "remote.${r}.fetch" >/dev/null 2>&1; then
+        print -- "Would configure remote.${r}.fetch = +refs/heads/*:refs/remotes/${r}/*"
+      fi
+    else
+      _wt-common ensure-fetch-refspec "$wt_common_dir" "$r" || return $?
+    fi
   done
   command git -C "$wt_common_dir" fetch "${fetch_args[@]}" "${git_args[@]}" --all || return $?
-  print -- "Synced all remotes ($wt_common_dir)"
+  if (( dry_run )); then
+    print -- "Dry-run sync complete for all remotes ($wt_common_dir)"
+  else
+    print -- "Synced all remotes ($wt_common_dir)"
+  fi
 else
   if ! command git -C "$wt_common_dir" config --get "remote.${remote}.url" >/dev/null 2>&1; then
     print -u2 -- "wt-sync: remote '$remote' is not configured"
     return 1
   fi
-  _wt-common ensure-fetch-refspec "$wt_common_dir" "$remote" || return $?
+  if (( dry_run )); then
+    if ! command git -C "$wt_common_dir" config --get "remote.${remote}.fetch" >/dev/null 2>&1; then
+      print -- "Would configure remote.${remote}.fetch = +refs/heads/*:refs/remotes/${remote}/*"
+    fi
+  else
+    _wt-common ensure-fetch-refspec "$wt_common_dir" "$remote" || return $?
+  fi
   command git -C "$wt_common_dir" fetch "${fetch_args[@]}" "${git_args[@]}" "$remote" || return $?
-  command git -C "$wt_common_dir" remote set-head "$remote" --auto >/dev/null 2>&1 || true
-  print -- "Synced $remote ($wt_common_dir)"
+  if (( dry_run )); then
+    print -- "Dry-run sync complete for $remote ($wt_common_dir)"
+  else
+    command git -C "$wt_common_dir" remote set-head "$remote" --auto >/dev/null 2>&1 || true
+    print -- "Synced $remote ($wt_common_dir)"
+  fi
 fi
 
 if (( ! do_ff )); then
@@ -186,10 +214,26 @@ for (( i = 1; i <= ${#wt_paths}; i++ )); do
     continue
   fi
 
+  if [[ -n "${wt_locked[i]}" ]]; then
+    print -- "Skipped locked worktree $wt_branch ($wt_path): behind by $behind"
+    continue
+  fi
+
+  local wt_busy_reason="" wt_busy_tag=""
+  if _wt-common is-worktree-busy "$wt_path"; then
+    print -- "Skipped busy worktree ($wt_busy_reason) $wt_branch ($wt_path): behind by $behind"
+    continue
+  fi
+
   local dirty_out=""
   dirty_out="$(command git -C "$wt_path" status --porcelain 2>/dev/null || true)"
   if [[ -n "$dirty_out" ]]; then
     print -- "Skipped dirty worktree $wt_branch ($wt_path): behind by $behind"
+    continue
+  fi
+
+  if (( dry_run )); then
+    print -- "Would fast-forward $wt_branch ($wt_path) by $behind commit(s)"
     continue
   fi
 

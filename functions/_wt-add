@@ -6,7 +6,7 @@ _wt-complete git-subcmd worktree add && return
 local curcontext="$curcontext" state line
 typeset -A opt_args
 
-_arguments -S -C \
+_arguments -s -S -C \
   '(- *)'{-h,--help}'[Show help message]' \
   '(-b --new -B --force-new --detach)'{-b,--new}'[Create a new branch from --base or default branch]' \
   '(-b --new -B --force-new --detach)'{-B,--force-new}'[Create or reset branch from --base or default branch]' \
@@ -16,6 +16,7 @@ _arguments -S -C \
   '(--no-track)--track[Configure upstream tracking for the branch]' \
   '(--track)--no-track[Do not configure upstream tracking for the branch]' \
   '--no-cd[Stay in current directory instead of entering new worktree]' \
+  '(-n --dry-run)'{-n,--dry-run}'[Preview worktree creation without making changes]' \
   '(-C --repo)'{-C,--repo=}'[Run against repository at path]:repository:_files -/' \
   '1:branch or commit:->target' \
   '2:worktree path:_files -/'

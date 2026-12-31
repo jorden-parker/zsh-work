@@ -9,7 +9,7 @@ typeset -A opt_args
 _arguments -s -S -C \
   '(- *)'{-h,--help}'[Show help message]' \
   '(--current *)--current[Remove the linked worktree containing the current directory]' \
-  '*'{-f,--force}'[Force removal of dirty worktrees (repeat to force locked)]' \
+  '*'{-f,--force}'[Force removal of dirty/busy worktrees (repeat to force locked)]' \
   '(-d --delete-branch -D --force-delete-branch)'{-d,--delete-branch}'[Also delete local branch (git branch -d)]' \
   '(-d --delete-branch -D --force-delete-branch)'{-D,--force-delete-branch}'[Also force-delete local branch (git branch -D)]' \
   '(-n --dry-run)'{-n,--dry-run}'[Show what would be removed without making changes]' \

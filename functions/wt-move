@@ -3,6 +3,7 @@ emulate -L zsh
 setopt local_options extended_glob pipe_fail
 
 local force_count=0
+local dry_run=0
 local repo_arg=""
 local -a positional=()
 local -a git_args=()
@@ -14,22 +15,26 @@ while (( $# > 0 )); do
 Usage: wt-move [options] <target> <new-path> [-- <git-worktree-move-args>...]
 
 Move a linked git worktree (matched by path, branch name, or directory name) to
-<new-path>. If your shell is currently inside the moved worktree, updates the
-working directory to the matching path in the new location.
+<new-path>. Refuses to move the bare repository, main worktree, into the git
+directory, over an existing path, or while a git operation is in progress
+unless forced. If your shell is inside the moved worktree, updates the working
+directory to the matching path in the new location.
 
 Options:
-  -f, --force        Move the worktree even if it is locked (repeat to force)
+  -f, --force        Move even if locked or an operation is in progress (repeat to force)
+  -n, --dry-run      Show what would be moved without making changes
   -C, --repo <path>  Run against the repository at <path>
   -h, --help         Show this help message
 
 Examples:
   wt-move feat/login ../widget-auth
+  wt-move --dry-run feat/login ../widget-auth
   wt-move widget-feat-login ../archive/
   wt-move -f locked-wt ../new-location
 EOF
       return 0
       ;;
-    -[f](#c2,))
+    -[fn](#c2,))
       local chars="${1#-}"
       shift
       local -a expanded=()
@@ -41,6 +46,10 @@ EOF
       ;;
     -f|--force)
       (( force_count++ ))
+      shift
+      ;;
+    -n|--dry-run)
+      dry_run=1
       shift
       ;;
     -C|--repo)
@@ -137,12 +146,44 @@ else
   final_path="$dest_arg"
 fi
 
+if _wt-common is-inside-dir "$final_path" "$wt_common_dir"; then
+  print -u2 -- "wt-move: refusing to move worktree inside git directory '$wt_common_dir'"
+  return 1
+fi
+
+if [[ -e "$final_path" ]]; then
+  print -u2 -- "wt-move: destination path '$final_path' already exists"
+  return 1
+fi
+
+local effective_force=$force_count
+local arg=""
+for arg in "${git_args[@]}"; do
+  [[ "$arg" == "-f" || "$arg" == "--force" ]] && (( effective_force++ ))
+done
+
+if (( effective_force == 0 )) && [[ -d "$old_path" ]]; then
+  local wt_busy_reason="" wt_busy_tag=""
+  if _wt-common is-worktree-busy "$old_path"; then
+    print -u2 -- "wt-move: worktree '$old_path' has a $wt_busy_reason (finish/abort it or pass -f/--force)"
+    return 1
+  fi
+fi
+
 local cwd_real="${PWD:A}"
 local inside_moved=0
 local rel_sub=""
 if _wt-common is-inside-dir "$cwd_real" "$old_path"; then
   inside_moved=1
   rel_sub="${cwd_real#$old_path}"
+fi
+
+if (( dry_run )); then
+  print -- "Would move worktree from $old_path to $final_path"
+  if (( inside_moved )); then
+    print -- "Would change directory to ${final_path}${rel_sub}"
+  fi
+  return 0
 fi
 
 local -a force_args=()

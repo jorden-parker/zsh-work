@@ -175,7 +175,7 @@ if [[ -e "$target" ]]; then
   return 1
 fi
 
-command git clone --bare "${git_args[@]}" "$url" "$target" || return $?
+command git clone --bare "${git_args[@]}" -- "$url" "$target" || return $?
 
 # Configure standard remote-tracking fetch refspec unless already set (e.g. --mirror).
 if ! command git -C "$target" config --get remote.origin.fetch >/dev/null 2>&1; then
