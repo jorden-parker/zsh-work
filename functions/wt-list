@@ -1,0 +1,234 @@
+# List git worktrees for the current or specified repository.
+emulate -L zsh
+setopt local_options extended_glob pipe_fail
+
+local show_status=0
+local paths_only=0
+local include_bare=0
+local porcelain=0
+local repo_arg=""
+local -a positional=()
+
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      cat <<'EOF'
+Usage: wt-list [options]
+
+List git worktrees for the current repository (or one specified via --repo),
+marking the active worktree with '*' and displaying branch, commit, and tags.
+
+Options:
+  -s, --status       Include working tree clean/dirty and upstream ahead/behind status
+  --paths            Print only worktree paths (excludes bare repo unless --include-bare)
+  --include-bare     Include the bare repository entry when using --paths
+  --porcelain        Output raw `git worktree list --porcelain` format
+  -C, --repo <path>  Run against the repository at <path>
+  -h, --help         Show this help message
+
+Examples:
+  wt-list
+  wt-list --status
+  wt-list --paths
+  wt-list --repo widget.git
+EOF
+      return 0
+      ;;
+    -s|--status)
+      show_status=1
+      shift
+      ;;
+    --paths)
+      paths_only=1
+      shift
+      ;;
+    --include-bare)
+      include_bare=1
+      shift
+      ;;
+    --porcelain)
+      porcelain=1
+      shift
+      ;;
+    -C|--repo)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "wt-list: $1 requires a repository path"
+        return 2
+      fi
+      repo_arg="$2"
+      shift 2
+      ;;
+    --repo=*)
+      repo_arg="${1#--repo=}"
+      if [[ -z "$repo_arg" ]]; then
+        print -u2 -- "wt-list: --repo requires a repository path"
+        return 2
+      fi
+      shift
+      ;;
+    --)
+      shift
+      positional+=("$@")
+      break
+      ;;
+    -*)
+      print -u2 -- "wt-list: unknown option: $1"
+      print -u2 -- "Run 'wt-list --help' for usage."
+      return 2
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if (( ${#positional} > 0 )); then
+  print -u2 -- "Usage: wt-list [options]"
+  return 2
+fi
+
+if (( paths_only && porcelain )); then
+  print -u2 -- "wt-list: --paths and --porcelain cannot be used together"
+  return 2
+fi
+
+if (( show_status && (paths_only || porcelain) )); then
+  print -u2 -- "wt-list: -s/--status cannot be used with --paths or --porcelain"
+  return 2
+fi
+
+if (( include_bare && ! paths_only )); then
+  print -u2 -- "wt-list: --include-bare requires --paths"
+  return 2
+fi
+
+if (( ! $+commands[git] )); then
+  print -u2 -- "wt-list: git is required but was not found in PATH"
+  return 1
+fi
+
+(( $+functions[_wt-common] )) || autoload -Uz _wt-common
+
+local wt_common_dir="" wt_root_dir="" wt_is_bare=0 wt_base_dir="" wt_prefix=""
+if ! _wt-common resolve-repo "$repo_arg"; then
+  if [[ -n "$repo_arg" ]]; then
+    print -u2 -- "wt-list: not a git repository: $repo_arg"
+  else
+    print -u2 -- "wt-list: not inside a git repository (use -C/--repo <path> to specify one)"
+  fi
+  return 1
+fi
+
+if (( porcelain )); then
+  command git -C "$wt_common_dir" worktree list --porcelain
+  return $?
+fi
+
+local -a wt_paths=() wt_heads=() wt_branches=() wt_bare=() wt_detached=() wt_locked=() wt_prunable=()
+_wt-common list-worktrees "$wt_common_dir"
+
+local i
+if (( paths_only )); then
+  for (( i = 1; i <= ${#wt_paths}; i++ )); do
+    (( wt_bare[i] && ! include_bare )) && continue
+    print -r -- "${wt_paths[i]}"
+  done
+  return 0
+fi
+
+# Identify active worktree (deepest matching path containing $PWD).
+local active_idx=0
+local active_len=0
+local cwd_real="${PWD:A}"
+for (( i = 1; i <= ${#wt_paths}; i++ )); do
+  if _wt-common is-inside-dir "$cwd_real" "${wt_paths[i]}"; then
+    if (( ${#wt_paths[i]} > active_len )); then
+      active_len=${#wt_paths[i]}
+      active_idx=$i
+    fi
+  fi
+done
+
+local -a labels=()
+local -a shas=()
+local -a tags=()
+local max_label=6
+local max_sha=7
+local max_path=0
+
+for (( i = 1; i <= ${#wt_paths}; i++ )); do
+  local label="" sha=""
+  if (( wt_bare[i] )); then
+    label="(bare)"
+    sha="-"
+  elif [[ -n "${wt_branches[i]}" ]]; then
+    label="${wt_branches[i]}"
+    sha="${wt_heads[i]:0:7}"
+  elif (( wt_detached[i] )); then
+    label="(detached)"
+    sha="${wt_heads[i]:0:7}"
+  else
+    label="(unknown)"
+    sha="${wt_heads[i]:0:7}"
+  fi
+  [[ -z "$sha" ]] && sha="-"
+
+  local -a item_tags=()
+  if (( show_status && ! wt_bare[i] )) && [[ -d "${wt_paths[i]}" ]]; then
+    local dirty_out=""
+    dirty_out="$(command git -C "${wt_paths[i]}" status --porcelain 2>/dev/null || true)"
+    if [[ -n "$dirty_out" ]]; then
+      item_tags+=(dirty)
+    else
+      item_tags+=(clean)
+    fi
+
+    if [[ -n "${wt_branches[i]}" ]]; then
+      local track=""
+      track="$(command git -C "$wt_common_dir" for-each-ref --format='%(upstream:track)' "refs/heads/${wt_branches[i]}" 2>/dev/null || true)"
+      if [[ "$track" == "[gone]" ]]; then
+        item_tags+=(gone)
+      elif command git -C "${wt_paths[i]}" rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
+        local counts="" ahead=0 behind=0
+        counts="$(command git -C "${wt_paths[i]}" rev-list --left-right --count 'HEAD...@{u}' 2>/dev/null || true)"
+        if [[ -n "$counts" ]]; then
+          ahead="${counts%%[[:space:]]*}"
+          behind="${counts##*[[:space:]]}"
+          if (( ahead > 0 && behind > 0 )); then
+            item_tags+=("+${ahead}/-${behind}")
+          elif (( ahead > 0 )); then
+            item_tags+=("+${ahead}")
+          elif (( behind > 0 )); then
+            item_tags+=("-${behind}")
+          fi
+        fi
+      fi
+    fi
+  fi
+
+  [[ -n "${wt_locked[i]}" ]] && item_tags+=(locked)
+  [[ -n "${wt_prunable[i]}" ]] && item_tags+=(prunable)
+
+  labels+=("$label")
+  shas+=("$sha")
+  if (( ${#item_tags} > 0 )); then
+    tags+=("[${(j: :)item_tags}]")
+  else
+    tags+=("")
+  fi
+
+  (( ${#label} > max_label )) && max_label=${#label}
+  (( ${#sha} > max_sha )) && max_sha=${#sha}
+  (( ${#wt_paths[i]} > max_path )) && max_path=${#wt_paths[i]}
+done
+
+for (( i = 1; i <= ${#wt_paths}; i++ )); do
+  local mark=" "
+  (( i == active_idx )) && mark="*"
+  if [[ -n "${tags[i]}" ]]; then
+    printf '%s %-*s  %-*s  %-*s  %s\n' "$mark" "$max_label" "${labels[i]}" "$max_sha" "${shas[i]}" "$max_path" "${wt_paths[i]}" "${tags[i]}"
+  else
+    printf '%s %-*s  %-*s  %s\n' "$mark" "$max_label" "${labels[i]}" "$max_sha" "${shas[i]}" "${wt_paths[i]}"
+  fi
+done

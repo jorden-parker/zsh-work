@@ -1,0 +1,21 @@
+#compdef wt-sync
+
+(( $+functions[_wt-complete] )) || autoload -Uz _wt-complete
+_wt-complete git-subcmd fetch && return
+
+local curcontext="$curcontext" state line
+typeset -A opt_args
+
+_arguments -S -C \
+  '(- *)'{-h,--help}'[Show help message]' \
+  '(--all)--remote=[Remote to fetch]:remote:->remotes' \
+  '(--remote)--all[Fetch and prune all configured remotes]' \
+  '--no-prune[Do not prune deleted remote-tracking branches]' \
+  '--ff[Fast-forward clean worktrees strictly behind their upstream]' \
+  '(-C --repo)'{-C,--repo=}'[Run against repository at path]:repository:_files -/'
+
+case "$state" in
+  remotes)
+    _wt-complete remotes
+    ;;
+esac

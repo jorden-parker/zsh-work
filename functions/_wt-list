@@ -1,0 +1,9 @@
+#compdef wt-list
+
+_arguments -S \
+  '(- *)'{-h,--help}'[Show help message]' \
+  '(-s --status --paths --porcelain --include-bare)'{-s,--status}'[Include clean/dirty and ahead/behind status]' \
+  '(-s --status --porcelain)--paths[Print only worktree paths]' \
+  '(-s --status --porcelain)--include-bare[Include bare repository entry with --paths]' \
+  '(-s --status --paths --include-bare)--porcelain[Output raw git worktree list --porcelain format]' \
+  '(-C --repo)'{-C,--repo=}'[Run against repository at path]:repository:_files -/'

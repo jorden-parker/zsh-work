@@ -39,6 +39,16 @@ assert_contains() {
   esac
 }
 
+assert_not_contains() {
+  haystack="$1"
+  needle="$2"
+  label="$3"
+  case "$haystack" in
+    *"$needle"*) fail "$label (unexpected [$needle] in [$haystack])" ;;
+    *) pass "$label" ;;
+  esac
+}
+
 # ---------------------------------------------------------------------------
 # 1. Installer tests in throwaway HOME / ZDOTDIR
 # ---------------------------------------------------------------------------
@@ -155,32 +165,39 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# 2. Loader (init.zsh) non-override and shell hygiene tests
+# 2. Loader (init.zsh) non-override, shell hygiene, and function inventory
 # ---------------------------------------------------------------------------
 
 test_loader_non_override_and_hygiene() {
-  # Verify init.zsh loads gh-bare-clone, does not leak options or variables,
+  # Verify init.zsh loads all public functions, does not leak options or variables,
   # works under hostile zsh options, and does not override existing functions/aliases.
   out=$(zsh -fc "
     setopt NO_FUNCTION_ARGZERO KSH_ARRAYS GLOB_DOTS SH_WORD_SPLIT
     source '$repo_dir/init.zsh'
     echo \"loaded=\${+functions[gh-bare-clone]}\"
+    echo \"wt_add_loaded=\${+functions[wt-add]}\"
     echo \"comp_not_fn=\${+functions[_gh-bare-clone]}\"
+    echo \"helper_not_fn=\${+functions[_wt-common]}\"
     echo \"ksh=\${options[ksharrays]}\"
     echo \"leaked_root=\${+root}\"
   ")
   assert_contains "$out" "loaded=1" "init.zsh autoloads gh-bare-clone under strict/unusual options"
+  assert_contains "$out" "wt_add_loaded=1" "init.zsh autoloads wt-add under strict/unusual options"
   assert_contains "$out" "comp_not_fn=0" "init.zsh skips _* completion files when autoloading functions"
+  assert_contains "$out" "helper_not_fn=0" "init.zsh skips _* helper files when autoloading functions"
   assert_contains "$out" "ksh=on" "init.zsh does not alter caller shell options"
   assert_contains "$out" "leaked_root=0" "init.zsh does not leak local variables"
 
   # Existing user function must not be overridden
   fn_out=$(zsh -fc "
     gh-bare-clone() { echo 'custom-user-fn'; }
+    wt-cd() { echo 'custom-wt-cd'; }
     source '$repo_dir/init.zsh'
     gh-bare-clone
+    wt-cd
   ")
-  assert_eq "$fn_out" "custom-user-fn" "init.zsh does not override existing user function"
+  assert_contains "$fn_out" "custom-user-fn" "init.zsh does not override existing user function (gh-bare-clone)"
+  assert_contains "$fn_out" "custom-wt-cd" "init.zsh does not override existing user function (wt-cd)"
 
   # Existing user alias must not be overridden
   alias_out=$(zsh -fc "
@@ -190,6 +207,18 @@ test_loader_non_override_and_hygiene() {
     eval gh-bare-clone
   ")
   assert_eq "$alias_out" "custom-user-alias" "init.zsh does not override existing user alias"
+
+  # Existing user function keeps its completion when compinit already ran
+  comp_override=$(zsh -fc "
+    autoload -Uz compinit
+    compinit -u -d '$tmp_root/zcompdump_override'
+    wt-add() { echo custom; }
+    _custom_wt_add() { :; }
+    compdef _custom_wt_add wt-add
+    source '$repo_dir/init.zsh'
+    echo \"comp=\${_comps[wt-add]}\"
+  ")
+  assert_eq "$comp_override" "comp=_custom_wt_add" "init.zsh does not override completion of existing user function"
 
   # Re-sourcing init.zsh does not duplicate fpath entry
   fpath_count=$(zsh -fc "
@@ -202,6 +231,75 @@ test_loader_non_override_and_hygiene() {
     echo \$count
   ")
   assert_eq "$fpath_count" "1" "re-sourcing init.zsh does not duplicate fpath entry"
+}
+
+test_every_function_has_help_syntax_and_completion() {
+  status_out=$(ZDOTDIR="$tmp_root/zdot" "$repo_dir/install" status)
+
+  for fn_path in "$repo_dir"/functions/*; do
+    [ -f "$fn_path" ] || continue
+    fn_name=$(basename "$fn_path")
+
+    if zsh -n "$fn_path" 2>/dev/null; then
+      pass "zsh -n syntax check passes for functions/$fn_name"
+    else
+      fail "zsh -n syntax check failed for functions/$fn_name"
+    fi
+
+    case "$fn_name" in
+      .* | _* | README*) continue ;;
+    esac
+
+    comp_path="$repo_dir/functions/_$fn_name"
+    if [ -f "$comp_path" ]; then
+      pass "completion file exists for $fn_name (_$fn_name)"
+    else
+      fail "missing completion file for $fn_name (expected functions/_$fn_name)"
+      continue
+    fi
+
+    first_line=$(head -n 1 "$comp_path")
+    assert_eq "$first_line" "#compdef $fn_name" "_$fn_name starts with #compdef $fn_name"
+
+    assert_contains "$status_out" "- $fn_name" "install status lists $fn_name"
+
+    help_out=$(zsh -fc "source '$repo_dir/init.zsh' && $fn_name --help")
+    assert_contains "$help_out" "Usage: $fn_name" "$fn_name --help prints usage"
+
+    short_help_out=$(zsh -fc "source '$repo_dir/init.zsh' && $fn_name -h")
+    assert_contains "$short_help_out" "Usage: $fn_name" "$fn_name -h prints usage"
+
+    unknown_rc=0
+    zsh -fc "source '$repo_dir/init.zsh' && $fn_name --not-a-real-flag" >/dev/null 2>&1 || unknown_rc=$?
+    assert_eq "$unknown_rc" "2" "$fn_name rejects unknown flag with exit code 2"
+  done
+
+  # Verify compdef registration works BOTH when compinit runs before init.zsh and after init.zsh
+  comp_before=$(zsh -fc "
+    autoload -Uz compinit
+    compinit -u -d '$tmp_root/zcompdump_before'
+    source '$repo_dir/init.zsh'
+    for f in '$repo_dir'/functions/*(N-.); do
+      n=\${f:t}
+      [[ \$n == .* || \$n == _* || \$n == README* ]] && continue
+      [[ \"\${_comps[\$n]:-}\" == \"_\$n\" ]] || { echo \"MISSING:\$n\"; exit 1; }
+    done
+    echo OK
+  ")
+  assert_eq "$comp_before" "OK" "all functions register completions when compinit runs before init.zsh"
+
+  comp_after=$(zsh -fc "
+    source '$repo_dir/init.zsh'
+    autoload -Uz compinit
+    compinit -u -d '$tmp_root/zcompdump_after'
+    for f in '$repo_dir'/functions/*(N-.); do
+      n=\${f:t}
+      [[ \$n == .* || \$n == _* || \$n == README* ]] && continue
+      [[ \"\${_comps[\$n]:-}\" == \"_\$n\" ]] || { echo \"MISSING:\$n\"; exit 1; }
+    done
+    echo OK
+  ")
+  assert_eq "$comp_after" "OK" "all functions register completions when compinit runs after init.zsh"
 }
 
 # ---------------------------------------------------------------------------
@@ -217,7 +315,9 @@ setup_fake_github_remote() {
   git -C "$src_repo" config user.name "Test User"
   git -C "$src_repo" config user.email "test@example.com"
   echo "hello" >"$src_repo/README.md"
-  git -C "$src_repo" add README.md
+  mkdir -p "$src_repo/src"
+  echo "code" >"$src_repo/src/app.txt"
+  git -C "$src_repo" add README.md src/app.txt
   git -C "$src_repo" commit -m "initial" >/dev/null 2>&1
 
   git clone --bare "$src_repo" "$remotes_dir/acme/widget.git" >/dev/null 2>&1
@@ -335,12 +435,569 @@ test_gh_bare_clone() {
   assert_contains "$help_out" "Usage: gh-bare-clone" "--help prints usage"
 }
 
+# ---------------------------------------------------------------------------
+# 4. Worktree management (wt-*) end-to-end tests
+# ---------------------------------------------------------------------------
+
+test_worktree_management() {
+  wt_dir="$tmp_root/wt-suite"
+  mkdir -p "$wt_dir"
+  wt_dir_real=$(CDPATH= cd -- "$wt_dir" && pwd -P)
+
+  # Clone a fresh bare repo using gh-bare-clone
+  (
+    cd "$wt_dir"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone --https acme/widget" >/dev/null
+  )
+
+  # wt-add from parent directory with --repo creates sibling widget-main, sets upstream, and cds into it
+  add_main_pwd=$(
+    cd "$wt_dir"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --repo widget.git main >/dev/null && pwd -P"
+  )
+  assert_eq "$add_main_pwd" "$wt_dir_real/widget-main" "wt-add --repo widget.git main creates sibling widget-main and enters it"
+
+  main_upstream=$(git -C "$wt_dir/widget-main" rev-parse --abbrev-ref '@{u}')
+  assert_eq "$main_upstream" "origin/main" "wt-add configures origin/main upstream on bare-cloned local branch"
+
+  # wt-add rejects duplicate branch checkout cleanly
+  dup_err=$(
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add main 2>&1" || true
+  )
+  assert_contains "$dup_err" "already checked out" "wt-add reports when branch is already checked out"
+
+  # wt-add rejects nonexistent branch without -b
+  if (
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add nope-branch" >/dev/null 2>&1
+  ); then
+    fail "wt-add should reject nonexistent branch without -b"
+  else
+    pass "wt-add rejects nonexistent branch without -b"
+  fi
+
+  # wt-add -b creates new branch with sanitized sibling path and does NOT track origin/main
+  feat_pwd=$(
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add -b feat/login >/dev/null && pwd -P"
+  )
+  assert_eq "$feat_pwd" "$wt_dir_real/widget-feat-login" "wt-add -b feat/login creates widget-feat-login and enters it"
+
+  if git -C "$wt_dir/widget-feat-login" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
+    fail "wt-add -b new feature branch should not mistakenly track origin/main"
+  else
+    pass "wt-add -b defaults to --no-track for new branches"
+  fi
+
+  # wt-add --no-cd stays in caller directory, and relative [path] resolves against caller PWD
+  nocd_pwd=$(
+    cd "$wt_dir"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --repo widget.git --no-cd -b feat/custom --base feat/login custom-wt >/dev/null && pwd -P"
+  )
+  assert_eq "$nocd_pwd" "$wt_dir_real" "wt-add --no-cd keeps current directory unchanged"
+  if [ -d "$wt_dir/custom-wt" ] && [ ! -e "$wt_dir/widget.git/custom-wt" ]; then
+    pass "wt-add resolves explicit relative path against caller PWD (not bare repo)"
+  else
+    fail "wt-add misplaced explicit relative path"
+  fi
+
+  # wt-add --detach creates a detached worktree
+  det_pwd=$(
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --detach HEAD >/dev/null && pwd -P"
+  )
+  assert_contains "$det_pwd" "$wt_dir_real/widget-detached-" "wt-add --detach creates widget-detached-<sha>"
+
+  # Push a remote-only branch to fake remote, then test wt-add --fetch
+  git -C "$src_repo" checkout -b feat/remote-only >/dev/null 2>&1
+  echo "remote-feature" >"$src_repo/remote.txt"
+  git -C "$src_repo" add remote.txt
+  git -C "$src_repo" commit -m "remote feature" >/dev/null 2>&1
+  git -C "$src_repo" push "$remotes_dir/acme/widget.git" feat/remote-only >/dev/null 2>&1
+  git -C "$src_repo" checkout main >/dev/null 2>&1
+
+  remote_wt_pwd=$(
+    cd "$wt_dir/widget-main"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --fetch feat/remote-only >/dev/null && pwd -P"
+  )
+  assert_eq "$remote_wt_pwd" "$wt_dir_real/widget-feat-remote-only" "wt-add --fetch checks out remote-only branch"
+  remote_upstream=$(git -C "$wt_dir/widget-feat-remote-only" rev-parse --abbrev-ref '@{u}')
+  assert_eq "$remote_upstream" "origin/feat/remote-only" "wt-add configures upstream for remote-only branch"
+
+  # wt-cd: by branch, basename, suffix, --root, --print, no-arg from subdir, no-arg from bare
+  cd_branch=$(
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-cd feat/login && pwd -P"
+  )
+  assert_eq "$cd_branch" "$wt_dir_real/widget-feat-login" "wt-cd switches by branch name"
+
+  cd_suffix=$(
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-cd feat-login && pwd -P"
+  )
+  assert_eq "$cd_suffix" "$wt_dir_real/widget-feat-login" "wt-cd switches by unprefixed directory suffix"
+
+  cd_print=$(
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-cd --print feat/login"
+  )
+  assert_eq "$cd_print" "$wt_dir_real/widget-feat-login" "wt-cd --print outputs resolved path"
+
+  cd_root=$(
+    cd "$wt_dir/widget-feat-login"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-cd --root && pwd -P"
+  )
+  assert_eq "$cd_root" "$wt_dir_real/widget.git" "wt-cd --root enters bare repository"
+
+  cd_subdir=$(
+    cd "$wt_dir/widget-main/src"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-cd && pwd -P"
+  )
+  assert_eq "$cd_subdir" "$wt_dir_real/widget-main" "wt-cd with no args jumps from subdirectory to worktree root"
+
+  cd_from_bare=$(
+    cd "$wt_dir/widget.git"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-cd && pwd -P"
+  )
+  assert_eq "$cd_from_bare" "$wt_dir_real/widget-main" "wt-cd with no args from bare repo enters default branch worktree"
+
+  # wt-list: default, --status, --paths, --paths --include-bare, --porcelain
+  echo "dirty-change" >>"$wt_dir/widget-feat-login/README.md"
+  list_default=$(
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-list"
+  )
+  assert_contains "$list_default" "* main" "wt-list marks active worktree with *"
+  assert_contains "$list_default" "(bare)" "wt-list displays bare entry"
+  assert_contains "$list_default" "feat/login" "wt-list displays linked worktrees"
+  assert_contains "$list_default" "(detached)" "wt-list displays detached worktree"
+
+  list_status=$(
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-list --status"
+  )
+  assert_contains "$list_status" "[clean]" "wt-list --status reports clean worktrees"
+  assert_contains "$list_status" "[dirty]" "wt-list --status reports dirty worktrees"
+
+  list_paths=$(
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-list --paths"
+  )
+  assert_contains "$list_paths" "$wt_dir_real/widget-main" "wt-list --paths includes linked worktrees"
+  assert_not_contains "$list_paths" "$wt_dir_real/widget.git" "wt-list --paths excludes bare repo by default"
+
+  list_paths_bare=$(
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-list --paths --include-bare"
+  )
+  assert_contains "$list_paths_bare" "$wt_dir_real/widget.git" "wt-list --paths --include-bare includes bare repo"
+
+  # wt-move: moves worktree and preserves shell subdir when inside it
+  moved_pwd=$(
+    cd "$wt_dir/custom-wt/src"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-move feat/custom '$wt_dir/moved-custom' >/dev/null && pwd -P"
+  )
+  assert_eq "$moved_pwd" "$wt_dir_real/moved-custom/src" "wt-move moves worktree and updates PWD preserving relative subdir"
+
+  # wt-remove: dry-run, --current (auto-cds out), stacked -fD, refuses bare repo
+  dry_rm=$(
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-remove --dry-run -d feat/custom"
+  )
+  assert_contains "$dry_rm" "Would remove worktree" "wt-remove --dry-run previews removal"
+  assert_contains "$dry_rm" "Would delete branch: feat/custom" "wt-remove --dry-run previews branch deletion"
+  if [ -d "$wt_dir/moved-custom" ]; then
+    pass "wt-remove --dry-run does not remove worktree"
+  else
+    fail "wt-remove --dry-run unexpectedly deleted worktree"
+  fi
+
+  rm_cur_pwd=$(
+    cd "$wt_dir/moved-custom"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-remove --current -d >/dev/null && pwd -P"
+  )
+  assert_eq "$rm_cur_pwd" "$wt_dir_real/widget.git" "wt-remove --current cds to repo root before removing"
+  if [ ! -e "$wt_dir/moved-custom" ] && ! git -C "$wt_dir/widget.git" show-ref --verify --quiet refs/heads/feat/custom; then
+    pass "wt-remove --current -d removes worktree and deletes merged branch"
+  else
+    fail "wt-remove --current -d did not clean up worktree and branch"
+  fi
+
+  # Force-remove dirty worktree with stacked -fD
+  (
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-remove -fD feat/login" >/dev/null
+  )
+  if [ ! -e "$wt_dir/widget-feat-login" ] && ! git -C "$wt_dir/widget.git" show-ref --verify --quiet refs/heads/feat/login; then
+    pass "wt-remove -fD force-removes dirty worktree and deletes branch"
+  else
+    fail "wt-remove -fD failed to remove dirty worktree and branch"
+  fi
+
+  # Remove detached worktree by basename
+  det_base=$(basename "$det_pwd")
+  (
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-remove '$det_base'" >/dev/null
+  )
+  if [ ! -e "$det_pwd" ]; then
+    pass "wt-remove removes detached worktree by directory basename"
+  else
+    fail "wt-remove failed to remove detached worktree"
+  fi
+
+  # Refuse removing bare repository
+  if (
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-remove widget.git" >/dev/null 2>&1
+  ); then
+    fail "wt-remove should refuse removing bare repository"
+  else
+    pass "wt-remove refuses removing bare repository"
+  fi
+
+  # wt-sync: test --ff (fast-forwards clean behind worktree, skips dirty worktree)
+  # Advance remote main by 1 commit
+  echo "upstream-update" >>"$src_repo/README.md"
+  git -C "$src_repo" add README.md
+  git -C "$src_repo" commit -m "upstream commit" >/dev/null 2>&1
+  git -C "$src_repo" push "$remotes_dir/acme/widget.git" main >/dev/null 2>&1
+  expected_main_sha=$(git -C "$src_repo" rev-parse HEAD)
+
+  sync_out=$(
+    cd "$wt_dir/widget-main"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && wt-sync --ff"
+  )
+  assert_contains "$sync_out" "Fast-forwarded main" "wt-sync --ff reports fast-forwarded worktree"
+  actual_main_sha=$(git -C "$wt_dir/widget-main" rev-parse HEAD)
+  assert_eq "$actual_main_sha" "$expected_main_sha" "wt-sync --ff updates clean behind worktree to upstream commit"
+
+  # wt-sync configures missing remote.origin.fetch on plain git clone --bare repos
+  plain_bare="$wt_dir/plain-bare.git"
+  git clone --bare "$remotes_dir/acme/widget.git" "$plain_bare" >/dev/null 2>&1
+  (
+    cd "$plain_bare"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-sync" >/dev/null
+  )
+  plain_fetch=$(git -C "$plain_bare" config --get remote.origin.fetch)
+  assert_eq "$plain_fetch" "+refs/heads/*:refs/remotes/origin/*" "wt-sync configures remote.origin.fetch on plain bare clone"
+
+  # wt-prune: stale metadata, --gone (skips dirty, removes clean + deletes branch), --merged (never removes main)
+  # 1) Create a worktree and manually rm -rf it to create stale prunable metadata
+  (
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --no-cd -b feat/stale" >/dev/null
+  )
+  rm -rf "$wt_dir/widget-feat-stale"
+  (
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-prune" >/dev/null
+  )
+  stale_list=$(git -C "$wt_dir/widget.git" worktree list --porcelain)
+  assert_not_contains "$stale_list" "widget-feat-stale" "wt-prune clears stale worktree metadata"
+
+  # 2) Delete feat/remote-only on remote, then run wt-prune --fetch --gone --dry-run and -D
+  git -C "$remotes_dir/acme/widget.git" branch -D feat/remote-only >/dev/null 2>&1
+
+  # Also create a second gone worktree that is dirty (must be skipped!)
+  git -C "$src_repo" checkout -b feat/gone-dirty >/dev/null 2>&1
+  echo "dirty-gone" >"$src_repo/dg.txt"
+  git -C "$src_repo" add dg.txt
+  git -C "$src_repo" commit -m "gone dirty" >/dev/null 2>&1
+  git -C "$src_repo" push "$remotes_dir/acme/widget.git" feat/gone-dirty >/dev/null 2>&1
+  git -C "$src_repo" checkout main >/dev/null 2>&1
+  (
+    cd "$wt_dir/widget-main"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --no-cd --fetch feat/gone-dirty" >/dev/null
+  )
+  echo "uncommitted" >"$wt_dir/widget-feat-gone-dirty/dirty.txt"
+  git -C "$remotes_dir/acme/widget.git" branch -D feat/gone-dirty >/dev/null 2>&1
+
+  prune_dry=$(
+    cd "$wt_dir/widget-main"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && wt-prune --fetch --gone --dry-run -D 2>&1"
+  )
+  assert_contains "$prune_dry" "Would remove worktree" "wt-prune --fetch --gone --dry-run previews gone removal"
+  assert_contains "$prune_dry" "skipping dirty worktree" "wt-prune --gone skips dirty worktree"
+
+  # Run actual wt-prune --gone -D from inside the clean gone worktree (must cd out first!)
+  prune_pwd=$(
+    cd "$wt_dir/widget-feat-remote-only"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-prune --gone -D >/dev/null 2>&1 && pwd -P"
+  )
+  assert_eq "$prune_pwd" "$wt_dir_real/widget.git" "wt-prune --gone cds out when removing current worktree"
+  if [ ! -e "$wt_dir/widget-feat-remote-only" ] && ! git -C "$wt_dir/widget.git" show-ref --verify --quiet refs/heads/feat/remote-only; then
+    pass "wt-prune --gone -D removes clean gone worktree and deletes local branch"
+  else
+    fail "wt-prune --gone -D did not remove gone worktree and branch"
+  fi
+  if [ -d "$wt_dir/widget-feat-gone-dirty" ]; then
+    pass "wt-prune --gone leaves dirty gone worktree intact"
+  else
+    fail "wt-prune --gone unexpectedly deleted dirty worktree"
+  fi
+
+  # 3) Test wt-prune --merged -d (removes merged feature worktree, preserves main)
+  (
+    cd "$wt_dir/widget-main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --no-cd -b feat/already-merged" >/dev/null
+    zsh -fc "source '$repo_dir/init.zsh' && wt-prune --merged -d" >/dev/null
+  )
+  if [ ! -e "$wt_dir/widget-feat-already-merged" ] && [ -d "$wt_dir/widget-main" ]; then
+    pass "wt-prune --merged -d removes merged worktree and preserves default branch worktree"
+  else
+    fail "wt-prune --merged -d did not behave as expected"
+  fi
+
+  # -------------------------------------------------------------------------
+  # Alternative layouts: .bare container with .git file, and standard non-bare
+  # -------------------------------------------------------------------------
+  bare_container="$wt_dir/project"
+  mkdir -p "$bare_container"
+  (
+    cd "$bare_container"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone --https acme/widget .bare" >/dev/null
+    printf 'gitdir: ./.bare\n' > .git
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --no-cd main" >/dev/null
+  )
+  if [ -f "$bare_container/main/README.md" ]; then
+    pass ".bare container layout creates worktree at <project>/<branch>"
+  else
+    fail ".bare container layout did not create expected worktree path"
+  fi
+  bare_root_print=$(
+    cd "$bare_container/main"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-cd --root --print"
+  )
+  assert_eq "$bare_root_print" "$wt_dir_real/project" ".bare with .git pointer resolves --root to container dir"
+
+  # Standard non-bare repo layout
+  normal_repo="$wt_dir/normal-app"
+  git clone "$remotes_dir/acme/widget.git" "$normal_repo" >/dev/null 2>&1
+  (
+    cd "$normal_repo"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --no-cd -b feat/normal" >/dev/null
+  )
+  if [ -f "$wt_dir/normal-app-feat-normal/README.md" ]; then
+    pass "standard non-bare repo creates sibling worktree <repo>-<branch>"
+  else
+    fail "standard non-bare repo did not create sibling worktree"
+  fi
+  if (
+    cd "$wt_dir/normal-app-feat-normal"
+    zsh -fc "source '$repo_dir/init.zsh' && wt-remove normal-app" >/dev/null 2>&1
+  ); then
+    fail "wt-remove should refuse removing main worktree of non-bare repo"
+  else
+    pass "wt-remove refuses removing main worktree of non-bare repo"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 5. Interactive zsh Tab-completion tests via zpty for every function
+# ---------------------------------------------------------------------------
+
+test_zsh_completions_interactive() {
+  comp_repo="$tmp_root/comp-repo"
+  mkdir -p "$comp_repo"
+  (
+    cd "$comp_repo"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone --https acme/widget" >/dev/null
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --repo widget.git --no-cd main" >/dev/null
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --repo widget.git --no-cd -b feat/alpha" >/dev/null
+  )
+
+  comp_results=$(
+    REPO_DIR="$repo_dir" COMP_REPO="$comp_repo" TMP_COMP="$tmp_root/zpty-comp" zsh -fc '
+      zmodload zsh/zpty
+      mkdir -p "$TMP_COMP"
+      cat >"$TMP_COMP/.zshrc" <<EOF
+autoload -Uz compinit
+compinit -u -d "$TMP_COMP/zcompdump"
+source "$REPO_DIR/init.zsh"
+PS1="PROMPT> "
+
+_test_comp() {
+  local -a _captured=()
+  compadd() {
+    local -a m=()
+    builtin compadd -O m "\$@" 2>/dev/null
+    _captured+=("\${m[@]}")
+    builtin compadd "\$@"
+  }
+  _main_complete
+  unfunction compadd
+  compstate[list]=""
+  compstate[insert]=""
+  print -rl -- "\${(u)_captured[@]}" >"$TMP_COMP/out.txt"
+  print -r -- "DONE" >"$TMP_COMP/done.flag"
+}
+zle -C _test_comp list-choices _test_comp
+bindkey -e
+bindkey "^I" _test_comp
+setopt no_beep
+cd "$COMP_REPO"
+EOF
+
+      export TERM=xterm-256color ZDOTDIR="$TMP_COMP"
+      zpty -b comp zsh -i
+      local out=""
+      for (( i = 1; i <= 100; i++ )); do
+        zpty -r comp chunk 2>/dev/null && out+="$chunk"
+        [[ "$out" == *"PROMPT> "* ]] && break
+        sleep 0.02
+      done
+      tab=$(printf "\t")
+      ctrlu=$(printf "\025")
+
+      run_case() {
+        local name="$1"
+        local cmdline="$2"
+        local discard=""
+        while zpty -r comp discard 2>/dev/null; do :; done
+        rm -f "$TMP_COMP/done.flag" "$TMP_COMP/out.txt"
+        zpty -w -n comp "${ctrlu}${cmdline}${tab}"
+        local i
+        for (( i = 1; i <= 100; i++ )); do
+          while zpty -r comp discard 2>/dev/null; do :; done
+          [[ -f "$TMP_COMP/done.flag" ]] && break
+          sleep 0.02
+        done
+        local joined=""
+        if [[ -f "$TMP_COMP/out.txt" ]]; then
+          joined="${(j: :)${(@f)$(<"$TMP_COMP/out.txt")}}"
+        fi
+        print -r -- "${name}=${joined}"
+      }
+
+      run_case "gh_opts"       "gh-bare-clone -"
+      run_case "gh_help_excl"  "gh-bare-clone --help -"
+      run_case "gh_ssh_excl"   "gh-bare-clone --ssh -"
+      run_case "gh_git_pass"   "gh-bare-clone owner/repo -- --fil"
+      run_case "wt_add_opts"   "wt-add -"
+      run_case "wt_add_help"   "wt-add --help -"
+      run_case "wt_add_branch" "wt-add --repo widget.git "
+      run_case "wt_add_pass"   "wt-add main -- --lo"
+      run_case "wt_cd_opts"    "wt-cd -"
+      run_case "wt_cd_wt"      "wt-cd --repo widget.git "
+      run_case "wt_list_opts"  "wt-list -"
+      run_case "wt_list_paths" "wt-list --paths -"
+      run_case "wt_rm_opts"    "wt-remove -"
+      run_case "wt_rm_wt"      "wt-remove --repo widget.git "
+      run_case "wt_mv_opts"    "wt-move -"
+      run_case "wt_mv_wt"      "wt-move --repo widget.git "
+      run_case "wt_prune_opts" "wt-prune -"
+      run_case "wt_sync_opts"  "wt-sync -"
+      run_case "wt_sync_rem"   "wt-sync --repo widget.git --remote "
+
+      zpty -d comp
+    '
+  )
+
+  get_case() {
+    printf '%s\n' "$comp_results" | sed -n "s/^$1=//p"
+  }
+
+  gh_opts=$(get_case "gh_opts")
+  assert_contains "$gh_opts" "--help" "completion: gh-bare-clone offers --help"
+  assert_contains "$gh_opts" "--ssh" "completion: gh-bare-clone offers --ssh"
+  assert_contains "$gh_opts" "--https" "completion: gh-bare-clone offers --https"
+  assert_contains "$gh_opts" "--host" "completion: gh-bare-clone offers --host"
+
+  assert_eq "$(get_case "gh_help_excl")" "" "completion: gh-bare-clone --help excludes other options"
+
+  gh_ssh_excl=$(get_case "gh_ssh_excl")
+  assert_contains "$gh_ssh_excl" "--host" "completion: gh-bare-clone --ssh still offers --host"
+  assert_not_contains "$gh_ssh_excl" "--https" "completion: gh-bare-clone --ssh excludes --https"
+
+  assert_contains "$(get_case "gh_git_pass")" "--filter" "completion: gh-bare-clone -- delegates to git clone options"
+
+  wt_add_opts=$(get_case "wt_add_opts")
+  assert_contains "$wt_add_opts" "--help" "completion: wt-add offers --help"
+  assert_contains "$wt_add_opts" "--new" "completion: wt-add offers --new"
+  assert_contains "$wt_add_opts" "--base" "completion: wt-add offers --base"
+  assert_contains "$wt_add_opts" "--detach" "completion: wt-add offers --detach"
+  assert_contains "$wt_add_opts" "--fetch" "completion: wt-add offers --fetch"
+  assert_contains "$wt_add_opts" "--no-cd" "completion: wt-add offers --no-cd"
+  assert_contains "$wt_add_opts" "--repo" "completion: wt-add offers --repo"
+  assert_eq "$(get_case "wt_add_help")" "" "completion: wt-add --help excludes other options"
+  assert_contains "$(get_case "wt_add_branch")" "feat/alpha" "completion: wt-add --repo completes repository branches"
+  assert_contains "$(get_case "wt_add_pass")" "--lock" "completion: wt-add -- delegates to git worktree add options"
+
+  wt_cd_opts=$(get_case "wt_cd_opts")
+  assert_contains "$wt_cd_opts" "--help" "completion: wt-cd offers --help"
+  assert_contains "$wt_cd_opts" "--root" "completion: wt-cd offers --root"
+  assert_contains "$wt_cd_opts" "--print" "completion: wt-cd offers --print"
+  assert_contains "$(get_case "wt_cd_wt")" "feat/alpha" "completion: wt-cd completes worktree branches"
+  assert_contains "$(get_case "wt_cd_wt")" "widget-main" "completion: wt-cd completes worktree directory names"
+
+  wt_list_opts=$(get_case "wt_list_opts")
+  assert_contains "$wt_list_opts" "--help" "completion: wt-list offers --help"
+  assert_contains "$wt_list_opts" "--status" "completion: wt-list offers --status"
+  assert_contains "$wt_list_opts" "--paths" "completion: wt-list offers --paths"
+  assert_contains "$wt_list_opts" "--porcelain" "completion: wt-list offers --porcelain"
+  wt_list_paths=$(get_case "wt_list_paths")
+  assert_contains "$wt_list_paths" "--include-bare" "completion: wt-list --paths offers --include-bare"
+  assert_not_contains "$wt_list_paths" "--porcelain" "completion: wt-list --paths excludes --porcelain"
+
+  wt_rm_opts=$(get_case "wt_rm_opts")
+  assert_contains "$wt_rm_opts" "--help" "completion: wt-remove offers --help"
+  assert_contains "$wt_rm_opts" "--current" "completion: wt-remove offers --current"
+  assert_contains "$wt_rm_opts" "--delete-branch" "completion: wt-remove offers --delete-branch"
+  assert_contains "$wt_rm_opts" "--dry-run" "completion: wt-remove offers --dry-run"
+  assert_contains "$(get_case "wt_rm_wt")" "feat/alpha" "completion: wt-remove completes worktrees"
+
+  wt_mv_opts=$(get_case "wt_mv_opts")
+  assert_contains "$wt_mv_opts" "--help" "completion: wt-move offers --help"
+  assert_contains "$wt_mv_opts" "--force" "completion: wt-move offers --force"
+  assert_contains "$(get_case "wt_mv_wt")" "feat/alpha" "completion: wt-move completes worktrees"
+
+  wt_prune_opts=$(get_case "wt_prune_opts")
+  assert_contains "$wt_prune_opts" "--help" "completion: wt-prune offers --help"
+  assert_contains "$wt_prune_opts" "--fetch" "completion: wt-prune offers --fetch"
+  assert_contains "$wt_prune_opts" "--gone" "completion: wt-prune offers --gone"
+  assert_contains "$wt_prune_opts" "--merged" "completion: wt-prune offers --merged"
+  assert_contains "$wt_prune_opts" "--dry-run" "completion: wt-prune offers --dry-run"
+
+  wt_sync_opts=$(get_case "wt_sync_opts")
+  assert_contains "$wt_sync_opts" "--help" "completion: wt-sync offers --help"
+  assert_contains "$wt_sync_opts" "--remote" "completion: wt-sync offers --remote"
+  assert_contains "$wt_sync_opts" "--all" "completion: wt-sync offers --all"
+  assert_contains "$wt_sync_opts" "--ff" "completion: wt-sync offers --ff"
+  assert_contains "$(get_case "wt_sync_rem")" "origin" "completion: wt-sync --remote completes git remotes"
+}
+
 test_install_preserves_existing_zshrc
 test_install_handles_no_trailing_newline_and_symlink
 test_install_updates_moved_block_in_place
 test_install_refuses_malformed_markers
 test_loader_non_override_and_hygiene
+test_every_function_has_help_syntax_and_completion
 test_gh_bare_clone
+test_worktree_management
+test_zsh_completions_interactive
 
 echo ""
 echo "Results: $passed passed, $failed failed"

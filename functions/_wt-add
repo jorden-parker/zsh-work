@@ -1,0 +1,36 @@
+#compdef wt-add
+
+(( $+functions[_wt-complete] )) || autoload -Uz _wt-complete
+_wt-complete git-subcmd worktree add && return
+
+local curcontext="$curcontext" state line
+typeset -A opt_args
+
+_arguments -S -C \
+  '(- *)'{-h,--help}'[Show help message]' \
+  '(-b --new -B --force-new --detach)'{-b,--new}'[Create a new branch from --base or default branch]' \
+  '(-b --new -B --force-new --detach)'{-B,--force-new}'[Create or reset branch from --base or default branch]' \
+  '(--detach)--base=[Start point for new branch]:ref:->refs' \
+  '(-b --new -B --force-new --base)--detach[Create a detached HEAD worktree]' \
+  '--fetch[Fetch and prune origin before adding worktree]' \
+  '(--no-track)--track[Configure upstream tracking for the branch]' \
+  '(--track)--no-track[Do not configure upstream tracking for the branch]' \
+  '--no-cd[Stay in current directory instead of entering new worktree]' \
+  '(-C --repo)'{-C,--repo=}'[Run against repository at path]:repository:_files -/' \
+  '1:branch or commit:->target' \
+  '2:worktree path:_files -/'
+
+case "$state" in
+  refs)
+    _wt-complete refs
+    ;;
+  target)
+    if (( ${+opt_args[--detach]} )); then
+      _wt-complete refs
+    elif (( ${+opt_args[-b]} || ${+opt_args[--new]} || ${+opt_args[-B]} || ${+opt_args[--force-new]} )); then
+      _message -e branches 'new branch name'
+    else
+      _wt-complete branches
+    fi
+    ;;
+esac

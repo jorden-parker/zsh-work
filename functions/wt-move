@@ -1,0 +1,161 @@
+# Move a linked git worktree to a new path, updating the shell directory if inside it.
+emulate -L zsh
+setopt local_options extended_glob pipe_fail
+
+local force_count=0
+local repo_arg=""
+local -a positional=()
+local -a git_args=()
+
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      cat <<'EOF'
+Usage: wt-move [options] <target> <new-path> [-- <git-worktree-move-args>...]
+
+Move a linked git worktree (matched by path, branch name, or directory name) to
+<new-path>. If your shell is currently inside the moved worktree, updates the
+working directory to the matching path in the new location.
+
+Options:
+  -f, --force        Move the worktree even if it is locked (repeat to force)
+  -C, --repo <path>  Run against the repository at <path>
+  -h, --help         Show this help message
+
+Examples:
+  wt-move feat/login ../widget-auth
+  wt-move widget-feat-login ../archive/
+  wt-move -f locked-wt ../new-location
+EOF
+      return 0
+      ;;
+    -[f](#c2,))
+      local chars="${1#-}"
+      shift
+      local -a expanded=()
+      local idx
+      for (( idx = 1; idx <= ${#chars}; idx++ )); do
+        expanded+=("-${chars[idx]}")
+      done
+      set -- "${expanded[@]}" "$@"
+      ;;
+    -f|--force)
+      (( force_count++ ))
+      shift
+      ;;
+    -C|--repo)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "wt-move: $1 requires a repository path"
+        return 2
+      fi
+      repo_arg="$2"
+      shift 2
+      ;;
+    --repo=*)
+      repo_arg="${1#--repo=}"
+      if [[ -z "$repo_arg" ]]; then
+        print -u2 -- "wt-move: --repo requires a repository path"
+        return 2
+      fi
+      shift
+      ;;
+    --)
+      shift
+      git_args=("$@")
+      break
+      ;;
+    -*)
+      print -u2 -- "wt-move: unknown option: $1"
+      print -u2 -- "Run 'wt-move --help' for usage."
+      return 2
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if (( ${#positional} != 2 )); then
+  print -u2 -- "Usage: wt-move [options] <target> <new-path> [-- <git-worktree-move-args>...]"
+  return 2
+fi
+
+if (( ! $+commands[git] )); then
+  print -u2 -- "wt-move: git is required but was not found in PATH"
+  return 1
+fi
+
+(( $+functions[_wt-common] )) || autoload -Uz _wt-common
+
+local wt_common_dir="" wt_root_dir="" wt_is_bare=0 wt_base_dir="" wt_prefix=""
+if ! _wt-common resolve-repo "$repo_arg"; then
+  if [[ -n "$repo_arg" ]]; then
+    print -u2 -- "wt-move: not a git repository: $repo_arg"
+  else
+    print -u2 -- "wt-move: not inside a git repository (use -C/--repo <path> to specify one)"
+  fi
+  return 1
+fi
+
+local -a wt_paths=() wt_heads=() wt_branches=() wt_bare=() wt_detached=() wt_locked=() wt_prunable=()
+_wt-common list-worktrees "$wt_common_dir"
+
+local REPLY=""
+local wt_match_index=0
+local -a wt_ambiguous=()
+local rc=0
+_wt-common resolve-worktree "${positional[1]}" 1 || rc=$?
+if (( rc == 2 )); then
+  print -u2 -- "wt-move: ambiguous worktree target '${positional[1]}'; matches:"
+  local idx
+  for idx in "${wt_ambiguous[@]}"; do
+    print -u2 -- "  ${wt_paths[idx]}"
+  done
+  return 2
+elif (( rc != 0 )); then
+  print -u2 -- "wt-move: worktree not found: ${positional[1]}"
+  print -u2 -- "Run 'wt-list' to see available worktrees."
+  return 1
+fi
+
+if (( wt_bare[wt_match_index] )); then
+  print -u2 -- "wt-move: cannot move bare repository: ${wt_paths[wt_match_index]}"
+  return 1
+fi
+if (( ! wt_is_bare && wt_match_index == 1 )); then
+  print -u2 -- "wt-move: cannot move the main worktree: ${wt_paths[wt_match_index]}"
+  return 1
+fi
+
+local old_path="${wt_paths[wt_match_index]}"
+local dest_arg="${positional[2]:a}"
+local final_path=""
+if [[ -d "$dest_arg" ]]; then
+  final_path="${dest_arg:A}/${old_path:t}"
+else
+  final_path="$dest_arg"
+fi
+
+local cwd_real="${PWD:A}"
+local inside_moved=0
+local rel_sub=""
+if _wt-common is-inside-dir "$cwd_real" "$old_path"; then
+  inside_moved=1
+  rel_sub="${cwd_real#$old_path}"
+fi
+
+local -a force_args=()
+local f
+for (( f = 1; f <= force_count; f++ )); do
+  force_args+=(-f)
+done
+
+command git -C "$wt_common_dir" worktree move "${force_args[@]}" "${git_args[@]}" "$old_path" "$dest_arg" || return $?
+final_path="${final_path:A}"
+
+print -- "Moved worktree from $old_path to $final_path"
+
+if (( inside_moved )); then
+  builtin cd -- "${final_path}${rel_sub}" || return $?
+fi

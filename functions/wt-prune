@@ -1,0 +1,297 @@
+# Prune stale worktree metadata and optionally clean up gone or merged worktrees.
+emulate -L zsh
+setopt local_options extended_glob pipe_fail
+
+local do_fetch=0
+local prune_gone=0
+local prune_merged=0
+local base_ref=""
+local branch_delete=""
+local dry_run=0
+local verbose=0
+local repo_arg=""
+local -a positional=()
+local -a git_args=()
+
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      cat <<'EOF'
+Usage: wt-prune [options] [-- <git-worktree-prune-args>...]
+
+Prune stale git worktree administrative files, and optionally remove clean
+linked worktrees whose upstream branch is gone on the remote (--gone) or whose
+branch has been merged into the default branch (--merged).
+
+Options:
+  --fetch                  Fetch and prune origin before checking worktrees
+  --gone                   Remove clean linked worktrees whose upstream is [gone]
+  --merged                 Remove clean linked worktrees merged into --base (or default branch)
+  --base <ref>             Base ref for --merged checks (default: origin/HEAD or default branch)
+  -d, --delete-branch      Also delete local branches of removed worktrees (git branch -d)
+  -D, --force-delete-branch
+                           Also force-delete local branches of removed worktrees (git branch -D)
+  -n, --dry-run            Report what would be pruned or removed without making changes
+  -v, --verbose            Show verbose git worktree prune output
+  -C, --repo <path>        Run against the repository at <path>
+  -h, --help               Show this help message
+
+Examples:
+  wt-prune
+  wt-prune --verbose --dry-run
+  wt-prune --fetch --gone --dry-run
+  wt-prune --fetch --gone -D
+  wt-prune --merged -d
+EOF
+      return 0
+      ;;
+    -[dDnv](#c2,))
+      local chars="${1#-}"
+      shift
+      local -a expanded=()
+      local idx
+      for (( idx = 1; idx <= ${#chars}; idx++ )); do
+        expanded+=("-${chars[idx]}")
+      done
+      set -- "${expanded[@]}" "$@"
+      ;;
+    --fetch)
+      do_fetch=1
+      shift
+      ;;
+    --gone)
+      prune_gone=1
+      shift
+      ;;
+    --merged)
+      prune_merged=1
+      shift
+      ;;
+    --base)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "wt-prune: --base requires a commit-ish ref"
+        return 2
+      fi
+      base_ref="$2"
+      shift 2
+      ;;
+    --base=*)
+      base_ref="${1#--base=}"
+      if [[ -z "$base_ref" ]]; then
+        print -u2 -- "wt-prune: --base requires a commit-ish ref"
+        return 2
+      fi
+      shift
+      ;;
+    -d|--delete-branch)
+      if [[ "$branch_delete" == "force" ]]; then
+        print -u2 -- "wt-prune: -d/--delete-branch and -D/--force-delete-branch cannot be used together"
+        return 2
+      fi
+      branch_delete="safe"
+      shift
+      ;;
+    -D|--force-delete-branch)
+      if [[ "$branch_delete" == "safe" ]]; then
+        print -u2 -- "wt-prune: -d/--delete-branch and -D/--force-delete-branch cannot be used together"
+        return 2
+      fi
+      branch_delete="force"
+      shift
+      ;;
+    -n|--dry-run)
+      dry_run=1
+      shift
+      ;;
+    -v|--verbose)
+      verbose=1
+      shift
+      ;;
+    -C|--repo)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "wt-prune: $1 requires a repository path"
+        return 2
+      fi
+      repo_arg="$2"
+      shift 2
+      ;;
+    --repo=*)
+      repo_arg="${1#--repo=}"
+      if [[ -z "$repo_arg" ]]; then
+        print -u2 -- "wt-prune: --repo requires a repository path"
+        return 2
+      fi
+      shift
+      ;;
+    --)
+      shift
+      git_args=("$@")
+      break
+      ;;
+    -*)
+      print -u2 -- "wt-prune: unknown option: $1"
+      print -u2 -- "Run 'wt-prune --help' for usage."
+      return 2
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if (( ${#positional} > 0 )); then
+  print -u2 -- "Usage: wt-prune [options] [-- <git-worktree-prune-args>...]"
+  return 2
+fi
+
+if [[ -n "$base_ref" ]] && (( ! prune_merged )); then
+  print -u2 -- "wt-prune: --base requires --merged"
+  return 2
+fi
+
+if [[ -n "$branch_delete" ]] && (( ! prune_gone && ! prune_merged )); then
+  print -u2 -- "wt-prune: -d/--delete-branch and -D/--force-delete-branch require --gone or --merged"
+  return 2
+fi
+
+if (( ! $+commands[git] )); then
+  print -u2 -- "wt-prune: git is required but was not found in PATH"
+  return 1
+fi
+
+(( $+functions[_wt-common] )) || autoload -Uz _wt-common
+
+local wt_common_dir="" wt_root_dir="" wt_is_bare=0 wt_base_dir="" wt_prefix=""
+if ! _wt-common resolve-repo "$repo_arg"; then
+  if [[ -n "$repo_arg" ]]; then
+    print -u2 -- "wt-prune: not a git repository: $repo_arg"
+  else
+    print -u2 -- "wt-prune: not inside a git repository (use -C/--repo <path> to specify one)"
+  fi
+  return 1
+fi
+
+if (( do_fetch )); then
+  _wt-common ensure-fetch-refspec "$wt_common_dir" origin || return $?
+  command git -C "$wt_common_dir" fetch --prune origin || return $?
+fi
+
+local -a prune_args=()
+(( dry_run )) && prune_args+=(--dry-run)
+(( verbose )) && prune_args+=(--verbose)
+
+command git -C "$wt_common_dir" worktree prune "${prune_args[@]}" "${git_args[@]}" || return $?
+
+if (( ! prune_gone && ! prune_merged )); then
+  return 0
+fi
+
+local wt_default_ref="" wt_default_branch=""
+_wt-common default-branch "$wt_common_dir" origin || true
+
+local merge_base_ref="$base_ref"
+if (( prune_merged )); then
+  if [[ -z "$merge_base_ref" ]]; then
+    merge_base_ref="$wt_default_ref"
+  fi
+  if [[ -z "$merge_base_ref" ]] || ! command git -C "$wt_common_dir" rev-parse --verify --quiet "${merge_base_ref}^{commit}" >/dev/null 2>&1; then
+    print -u2 -- "wt-prune: invalid or unknown merge base ref: ${merge_base_ref:-<none>} (specify --base <ref>)"
+    return 1
+  fi
+fi
+
+local -a wt_paths=() wt_heads=() wt_branches=() wt_bare=() wt_detached=() wt_locked=() wt_prunable=()
+_wt-common list-worktrees "$wt_common_dir"
+
+local overall_rc=0
+local removed_count=0
+local cwd_real="${PWD:A}"
+local i
+
+for (( i = 1; i <= ${#wt_paths}; i++ )); do
+  (( wt_bare[i] )) && continue
+  (( ! wt_is_bare && i == 1 )) && continue
+
+  local wt_path="${wt_paths[i]}"
+  local wt_branch="${wt_branches[i]}"
+  [[ -z "$wt_branch" ]] && continue
+  [[ -n "$wt_default_branch" && "$wt_branch" == "$wt_default_branch" ]] && continue
+  [[ ! -d "$wt_path" ]] && continue
+
+  local -a reasons=()
+  if (( prune_gone )); then
+    local track=""
+    track="$(command git -C "$wt_common_dir" for-each-ref --format='%(upstream:track)' "refs/heads/${wt_branch}" 2>/dev/null || true)"
+    if [[ "$track" == "[gone]" ]]; then
+      reasons+=(gone)
+    fi
+  fi
+
+  if (( prune_merged )); then
+    if command git -C "$wt_common_dir" merge-base --is-ancestor "refs/heads/${wt_branch}" "${merge_base_ref}^{commit}" 2>/dev/null; then
+      reasons+=("merged into ${merge_base_ref}")
+    fi
+  fi
+
+  (( ${#reasons} == 0 )) && continue
+
+  local reason_str="${(j:, :)reasons}"
+  if [[ -n "${wt_locked[i]}" ]]; then
+    print -u2 -- "wt-prune: skipping locked worktree: $wt_path ($wt_branch, $reason_str)"
+    continue
+  fi
+
+  local dirty_out=""
+  dirty_out="$(command git -C "$wt_path" status --porcelain 2>/dev/null || true)"
+  if [[ -n "$dirty_out" ]]; then
+    print -u2 -- "wt-prune: skipping dirty worktree: $wt_path ($wt_branch, $reason_str)"
+    continue
+  fi
+
+  if (( dry_run )); then
+    print -- "Would remove worktree: $wt_path ($wt_branch, $reason_str)"
+    if [[ -n "$branch_delete" ]]; then
+      local del_flag="-d"
+      [[ "$branch_delete" == "force" ]] && del_flag="-D"
+      print -- "Would delete branch: $wt_branch (git branch $del_flag)"
+    fi
+    (( removed_count++ ))
+    continue
+  fi
+
+  if _wt-common is-inside-dir "$cwd_real" "$wt_path"; then
+    builtin cd -- "$wt_root_dir" || return $?
+    cwd_real="${PWD:A}"
+    print -- "Changed directory to $wt_root_dir"
+  fi
+
+  if ! command git -C "$wt_common_dir" worktree remove "$wt_path"; then
+    overall_rc=1
+    continue
+  fi
+
+  print -- "Removed worktree: $wt_path ($wt_branch, $reason_str)"
+  (( removed_count++ ))
+
+  if [[ -n "$branch_delete" ]]; then
+    local del_flag="-d"
+    [[ "$branch_delete" == "force" ]] && del_flag="-D"
+    if command git -C "$wt_common_dir" branch "$del_flag" "$wt_branch" >/dev/null 2>&1; then
+      print -- "Deleted branch: $wt_branch"
+    else
+      if [[ "$branch_delete" == "safe" ]]; then
+        print -u2 -- "wt-prune: removed worktree, but branch '$wt_branch' is not fully merged (use -D/--force-delete-branch to force)"
+      else
+        print -u2 -- "wt-prune: removed worktree, but failed to delete branch '$wt_branch'"
+      fi
+      overall_rc=1
+    fi
+  fi
+done
+
+if (( removed_count == 0 && verbose )); then
+  print -- "No matching linked worktrees to remove."
+fi
+
+return $overall_rc

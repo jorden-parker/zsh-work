@@ -20,13 +20,13 @@
     # Never override an existing alias or function already defined by the user.
     if (( ! $+aliases[$fn_name] && ! $+functions[$fn_name] )); then
       autoload -Uz "$fn_name"
-    fi
 
-    # If compinit already ran earlier in .zshrc, register matching completion too.
-    comp_name="_$fn_name"
-    if (( $+functions[compdef] )) && [[ -f "$fn_dir/$comp_name" ]] && (( ! $+functions[$comp_name] )); then
-      autoload -Uz "$comp_name"
-      compdef "$comp_name" "$fn_name"
+      # If compinit already ran earlier in .zshrc, register matching completion too.
+      comp_name="_$fn_name"
+      if (( $+functions[compdef] )) && [[ -f "$fn_dir/$comp_name" ]] && (( ! $+functions[$comp_name] )) && (( ! $+_comps[$fn_name] )); then
+        autoload -Uz "$comp_name"
+        compdef "$comp_name" "$fn_name"
+      fi
     fi
   done
 }

@@ -1,0 +1,192 @@
+# Switch to an existing git worktree by branch, directory name, or path.
+emulate -L zsh
+setopt local_options extended_glob pipe_fail
+
+local go_root=0
+local print_only=0
+local repo_arg=""
+local -a positional=()
+
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      cat <<'EOF'
+Usage: wt-cd [options] [target]
+
+Change directory to a git worktree matched by path, branch name, or directory
+name. With no target, jumps to the root of the current worktree (if inside a
+subdirectory) or to the default branch's worktree.
+
+Options:
+  -r, --root         Switch to the bare repository (or main worktree for non-bare repos)
+  -p, --print        Print the resolved path instead of changing directory
+  -C, --repo <path>  Run against the repository at <path>
+  -h, --help         Show this help message
+
+Examples:
+  wt-cd main
+  wt-cd feat/login
+  wt-cd --root
+  wt-cd --print feat/login
+  wt-cd --repo widget.git main
+EOF
+      return 0
+      ;;
+    -[rp](#c2,))
+      local chars="${1#-}"
+      shift
+      local -a expanded=()
+      local idx
+      for (( idx = 1; idx <= ${#chars}; idx++ )); do
+        expanded+=("-${chars[idx]}")
+      done
+      set -- "${expanded[@]}" "$@"
+      ;;
+    -r|--root)
+      go_root=1
+      shift
+      ;;
+    -p|--print)
+      print_only=1
+      shift
+      ;;
+    -C|--repo)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "wt-cd: $1 requires a repository path"
+        return 2
+      fi
+      repo_arg="$2"
+      shift 2
+      ;;
+    --repo=*)
+      repo_arg="${1#--repo=}"
+      if [[ -z "$repo_arg" ]]; then
+        print -u2 -- "wt-cd: --repo requires a repository path"
+        return 2
+      fi
+      shift
+      ;;
+    --)
+      shift
+      positional+=("$@")
+      break
+      ;;
+    -*)
+      print -u2 -- "wt-cd: unknown option: $1"
+      print -u2 -- "Run 'wt-cd --help' for usage."
+      return 2
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if (( go_root && ${#positional} > 0 )); then
+  print -u2 -- "wt-cd: --root cannot be combined with a worktree target"
+  return 2
+fi
+
+if (( ${#positional} > 1 )); then
+  print -u2 -- "Usage: wt-cd [options] [target]"
+  return 2
+fi
+
+if (( ! $+commands[git] )); then
+  print -u2 -- "wt-cd: git is required but was not found in PATH"
+  return 1
+fi
+
+(( $+functions[_wt-common] )) || autoload -Uz _wt-common
+
+local wt_common_dir="" wt_root_dir="" wt_is_bare=0 wt_base_dir="" wt_prefix=""
+if ! _wt-common resolve-repo "$repo_arg"; then
+  if [[ -n "$repo_arg" ]]; then
+    print -u2 -- "wt-cd: not a git repository: $repo_arg"
+  else
+    print -u2 -- "wt-cd: not inside a git repository (use -C/--repo <path> to specify one)"
+  fi
+  return 1
+fi
+
+local dest=""
+
+if (( go_root )); then
+  dest="$wt_root_dir"
+elif (( ${#positional} == 1 )); then
+  local -a wt_paths=() wt_heads=() wt_branches=() wt_bare=() wt_detached=() wt_locked=() wt_prunable=()
+  _wt-common list-worktrees "$wt_common_dir"
+
+  local REPLY=""
+  local wt_match_index=0
+  local -a wt_ambiguous=()
+  local rc=0
+  _wt-common resolve-worktree "${positional[1]}" 1 || rc=$?
+  if (( rc == 0 )); then
+    dest="$REPLY"
+  elif (( rc == 2 )); then
+    print -u2 -- "wt-cd: ambiguous worktree target '${positional[1]}'; matches:"
+    local idx
+    for idx in "${wt_ambiguous[@]}"; do
+      print -u2 -- "  ${wt_paths[idx]}"
+    done
+    return 2
+  else
+    print -u2 -- "wt-cd: worktree not found: ${positional[1]}"
+    print -u2 -- "Run 'wt-list' to see available worktrees."
+    return 1
+  fi
+else
+  # No target given: jump to current worktree top-level if inside a subdirectory.
+  if [[ -z "$repo_arg" ]]; then
+    local toplevel=""
+    if toplevel="$(command git rev-parse --show-toplevel 2>/dev/null)" && [[ -n "$toplevel" ]]; then
+      toplevel="${toplevel:A}"
+      if [[ "${PWD:A}" != "$toplevel" ]]; then
+        dest="$toplevel"
+      fi
+    fi
+  fi
+
+  if [[ -z "$dest" ]]; then
+    local -a wt_paths=() wt_heads=() wt_branches=() wt_bare=() wt_detached=() wt_locked=() wt_prunable=()
+    _wt-common list-worktrees "$wt_common_dir"
+
+    local wt_default_ref="" wt_default_branch=""
+    if _wt-common default-branch "$wt_common_dir" origin && [[ -n "$wt_default_branch" ]]; then
+      local i
+      for (( i = 1; i <= ${#wt_paths}; i++ )); do
+        if (( ! wt_bare[i] )) && [[ "${wt_branches[i]}" == "$wt_default_branch" ]]; then
+          dest="${wt_paths[i]}"
+          break
+        fi
+      done
+    fi
+
+    if [[ -z "$dest" ]]; then
+      local -a non_bare=()
+      local i
+      for (( i = 1; i <= ${#wt_paths}; i++ )); do
+        (( ! wt_bare[i] )) && non_bare+=("${wt_paths[i]}")
+      done
+      if (( ${#non_bare} == 1 )); then
+        dest="${non_bare[1]}"
+      else
+        print -u2 -- "wt-cd: specify a worktree target or use --root (run 'wt-list' to see available worktrees)"
+        return 1
+      fi
+    fi
+  fi
+fi
+
+if [[ ! -d "$dest" ]]; then
+  print -u2 -- "wt-cd: worktree directory does not exist: $dest (run 'wt-prune' to clean up)"
+  return 1
+fi
+
+if (( print_only )); then
+  print -r -- "$dest"
+else
+  builtin cd -- "$dest" || return $?
+fi

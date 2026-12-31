@@ -1,0 +1,20 @@
+#compdef wt-move
+
+(( $+functions[_wt-complete] )) || autoload -Uz _wt-complete
+_wt-complete git-subcmd worktree move && return
+
+local curcontext="$curcontext" state line
+typeset -A opt_args
+
+_arguments -s -S -C \
+  '(- *)'{-h,--help}'[Show help message]' \
+  '*'{-f,--force}'[Move worktree even if locked (repeat to force)]' \
+  '(-C --repo)'{-C,--repo=}'[Run against repository at path]:repository:_files -/' \
+  '1:worktree:->worktree' \
+  '2:new path:_files -/'
+
+case "$state" in
+  worktree)
+    _wt-complete worktrees
+    ;;
+esac

@@ -1,0 +1,275 @@
+# Safely remove one or more git worktrees and optionally delete their branches.
+emulate -L zsh
+setopt local_options extended_glob pipe_fail
+
+local remove_current=0
+local force_count=0
+local branch_delete=""
+local dry_run=0
+local repo_arg=""
+local -a positional=()
+local -a git_args=()
+
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      cat <<'EOF'
+Usage: wt-remove [options] <target>... [-- <git-worktree-remove-args>...]
+       wt-remove [options] --current [-- <git-worktree-remove-args>...]
+
+Remove one or more linked git worktrees matched by path, branch name, or
+directory name. If your shell is currently inside a worktree being removed,
+switches back to the repository root first.
+
+Options:
+  --current                Remove the linked worktree containing the current directory
+  -f, --force              Force removal of dirty worktrees (repeat to force locked worktrees)
+  -d, --delete-branch      Also delete the removed worktree's branch (git branch -d)
+  -D, --force-delete-branch
+                           Also force-delete the removed worktree's branch (git branch -D)
+  -n, --dry-run            Show what would be removed without making changes
+  -C, --repo <path>        Run against the repository at <path>
+  -h, --help               Show this help message
+
+Examples:
+  wt-remove feat/login
+  wt-remove -d feat/login
+  wt-remove --current -d
+  wt-remove -ff locked-wt
+  wt-remove --dry-run -D feat/old feat/older
+EOF
+      return 0
+      ;;
+    -[fdDn](#c2,))
+      local chars="${1#-}"
+      shift
+      local -a expanded=()
+      local idx
+      for (( idx = 1; idx <= ${#chars}; idx++ )); do
+        expanded+=("-${chars[idx]}")
+      done
+      set -- "${expanded[@]}" "$@"
+      ;;
+    --current)
+      remove_current=1
+      shift
+      ;;
+    -f|--force)
+      (( force_count++ ))
+      shift
+      ;;
+    -d|--delete-branch)
+      if [[ "$branch_delete" == "force" ]]; then
+        print -u2 -- "wt-remove: -d/--delete-branch and -D/--force-delete-branch cannot be used together"
+        return 2
+      fi
+      branch_delete="safe"
+      shift
+      ;;
+    -D|--force-delete-branch)
+      if [[ "$branch_delete" == "safe" ]]; then
+        print -u2 -- "wt-remove: -d/--delete-branch and -D/--force-delete-branch cannot be used together"
+        return 2
+      fi
+      branch_delete="force"
+      shift
+      ;;
+    -n|--dry-run)
+      dry_run=1
+      shift
+      ;;
+    -C|--repo)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "wt-remove: $1 requires a repository path"
+        return 2
+      fi
+      repo_arg="$2"
+      shift 2
+      ;;
+    --repo=*)
+      repo_arg="${1#--repo=}"
+      if [[ -z "$repo_arg" ]]; then
+        print -u2 -- "wt-remove: --repo requires a repository path"
+        return 2
+      fi
+      shift
+      ;;
+    --)
+      shift
+      git_args=("$@")
+      break
+      ;;
+    -*)
+      print -u2 -- "wt-remove: unknown option: $1"
+      print -u2 -- "Run 'wt-remove --help' for usage."
+      return 2
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if (( remove_current && ${#positional} > 0 )); then
+  print -u2 -- "wt-remove: --current cannot be combined with explicit worktree targets"
+  return 2
+fi
+
+if (( ! remove_current && ${#positional} == 0 )); then
+  print -u2 -- "Usage: wt-remove [options] <target>... [-- <git-worktree-remove-args>...]"
+  print -u2 -- "       wt-remove [options] --current [-- <git-worktree-remove-args>...]"
+  return 2
+fi
+
+if (( ! $+commands[git] )); then
+  print -u2 -- "wt-remove: git is required but was not found in PATH"
+  return 1
+fi
+
+(( $+functions[_wt-common] )) || autoload -Uz _wt-common
+
+local wt_common_dir="" wt_root_dir="" wt_is_bare=0 wt_base_dir="" wt_prefix=""
+if ! _wt-common resolve-repo "$repo_arg"; then
+  if [[ -n "$repo_arg" ]]; then
+    print -u2 -- "wt-remove: not a git repository: $repo_arg"
+  else
+    print -u2 -- "wt-remove: not inside a git repository (use -C/--repo <path> to specify one)"
+  fi
+  return 1
+fi
+
+local -a wt_paths=() wt_heads=() wt_branches=() wt_bare=() wt_detached=() wt_locked=() wt_prunable=()
+_wt-common list-worktrees "$wt_common_dir"
+
+local -a target_indices=()
+local -A seen_indices=()
+local cwd_real="${PWD:A}"
+
+if (( remove_current )); then
+  local cur_idx=0
+  local cur_len=0
+  local i
+  for (( i = 1; i <= ${#wt_paths}; i++ )); do
+    if _wt-common is-inside-dir "$cwd_real" "${wt_paths[i]}"; then
+      if (( ${#wt_paths[i]} > cur_len )); then
+        cur_len=${#wt_paths[i]}
+        cur_idx=$i
+      fi
+    fi
+  done
+
+  if (( cur_idx == 0 || wt_bare[cur_idx] )); then
+    print -u2 -- "wt-remove: current directory is not inside a linked worktree"
+    return 1
+  fi
+  if (( ! wt_is_bare && cur_idx == 1 )); then
+    print -u2 -- "wt-remove: cannot remove the main worktree: ${wt_paths[cur_idx]}"
+    return 1
+  fi
+  target_indices+=($cur_idx)
+else
+  local target=""
+  for target in "${positional[@]}"; do
+    local REPLY=""
+    local wt_match_index=0
+    local -a wt_ambiguous=()
+    local rc=0
+    _wt-common resolve-worktree "$target" 1 || rc=$?
+    if (( rc == 2 )); then
+      print -u2 -- "wt-remove: ambiguous worktree target '$target'; matches:"
+      local idx
+      for idx in "${wt_ambiguous[@]}"; do
+        print -u2 -- "  ${wt_paths[idx]}"
+      done
+      return 2
+    elif (( rc != 0 )); then
+      print -u2 -- "wt-remove: worktree not found: $target"
+      print -u2 -- "Run 'wt-list' to see available worktrees."
+      return 1
+    fi
+
+    if (( wt_bare[wt_match_index] )); then
+      print -u2 -- "wt-remove: cannot remove bare repository: ${wt_paths[wt_match_index]}"
+      return 1
+    fi
+    if (( ! wt_is_bare && wt_match_index == 1 )); then
+      print -u2 -- "wt-remove: cannot remove the main worktree: ${wt_paths[wt_match_index]}"
+      return 1
+    fi
+
+    if [[ -z "${seen_indices[$wt_match_index]:-}" ]]; then
+      seen_indices[$wt_match_index]=1
+      target_indices+=($wt_match_index)
+    fi
+  done
+fi
+
+# If currently inside any target worktree, step back to the repository root first.
+local need_cd=0
+local idx
+for idx in "${target_indices[@]}"; do
+  if _wt-common is-inside-dir "$cwd_real" "${wt_paths[idx]}"; then
+    need_cd=1
+    break
+  fi
+done
+
+if (( need_cd )); then
+  if (( dry_run )); then
+    print -- "Would change directory to $wt_root_dir"
+  else
+    builtin cd -- "$wt_root_dir" || return $?
+    print -- "Changed directory to $wt_root_dir"
+  fi
+fi
+
+local -a force_args=()
+local f
+for (( f = 1; f <= force_count; f++ )); do
+  force_args+=(-f)
+done
+
+local overall_rc=0
+for idx in "${target_indices[@]}"; do
+  local wt_path="${wt_paths[idx]}"
+  local wt_branch="${wt_branches[idx]}"
+
+  if (( dry_run )); then
+    if [[ -n "$wt_branch" ]]; then
+      print -- "Would remove worktree: $wt_path ($wt_branch)"
+    else
+      print -- "Would remove worktree: $wt_path"
+    fi
+    if [[ -n "$branch_delete" && -n "$wt_branch" ]]; then
+      local del_flag="-d"
+      [[ "$branch_delete" == "force" ]] && del_flag="-D"
+      print -- "Would delete branch: $wt_branch (git branch $del_flag)"
+    fi
+    continue
+  fi
+
+  if ! command git -C "$wt_common_dir" worktree remove "${force_args[@]}" "${git_args[@]}" "$wt_path"; then
+    overall_rc=1
+    continue
+  fi
+
+  if [[ -n "$wt_branch" ]]; then
+    print -- "Removed worktree: $wt_path ($wt_branch)"
+  else
+    print -- "Removed worktree: $wt_path"
+  fi
+
+  if [[ -n "$branch_delete" && -n "$wt_branch" ]]; then
+    local del_flag="-d"
+    [[ "$branch_delete" == "force" ]] && del_flag="-D"
+    if command git -C "$wt_common_dir" branch "$del_flag" "$wt_branch" >/dev/null; then
+      print -- "Deleted branch: $wt_branch"
+    else
+      print -u2 -- "wt-remove: removed worktree, but failed to delete branch '$wt_branch'"
+      overall_rc=1
+    fi
+  fi
+done
+
+return $overall_rc

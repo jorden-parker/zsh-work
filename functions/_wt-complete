@@ -1,0 +1,236 @@
+#autoload
+# Shared zsh completion helpers for zsh-work functions.
+
+local action="${1:-}"
+(( $# > 0 )) && shift
+
+case "$action" in
+  git-subcmd)
+    # If the cursor is after `--`, delegate completion to `_git` for the given subcommand words.
+    local dash_idx=${words[(i)--]}
+    if (( dash_idx < CURRENT )); then
+      local -a git_subcmd=("$@")
+      words=(git "${git_subcmd[@]}" "${words[dash_idx+1,-1]}")
+      (( CURRENT = CURRENT - dash_idx + 1 + ${#git_subcmd} ))
+      service=git
+      (( $+functions[_git] )) || autoload -Uz _git 2>/dev/null || return 1
+      _git
+      return 0
+    fi
+    return 1
+    ;;
+
+  repo-dir)
+    # Determine the repository path from -C / --repo if given on the command line, else current dir.
+    local repo_opt=""
+    if (( ${+opt_args[-C]} )) && [[ -n "${opt_args[-C]}" ]]; then
+      repo_opt="${(Q)opt_args[-C]}"
+    elif (( ${+opt_args[--repo]} )) && [[ -n "${opt_args[--repo]}" ]]; then
+      repo_opt="${(Q)opt_args[--repo]}"
+    else
+      local idx
+      for (( idx = 2; idx < CURRENT; idx++ )); do
+        case "${words[idx]}" in
+          --) break ;;
+          -C|--repo)
+            if (( idx + 1 < CURRENT )); then
+              repo_opt="${(Q)words[idx+1]}"
+            fi
+            (( idx++ ))
+            ;;
+          --repo=*)
+            repo_opt="${(Q)${words[idx]#--repo=}}"
+            ;;
+        esac
+      done
+    fi
+
+    if [[ -n "$repo_opt" ]]; then
+      if [[ "$repo_opt" == "~" ]]; then
+        repo_opt="$HOME"
+      elif [[ "$repo_opt" == "~/"* ]]; then
+        repo_opt="${HOME}/${repo_opt#\~/}"
+      fi
+      [[ -d "$repo_opt" ]] || return 1
+      REPLY="$(command git -C "$repo_opt" rev-parse --git-common-dir 2>/dev/null)" || return 1
+      [[ "$REPLY" != /* ]] && REPLY="${repo_opt:A}/${REPLY}"
+    else
+      REPLY="$(command git rev-parse --git-common-dir 2>/dev/null)" || return 1
+      [[ "$REPLY" != /* ]] && REPLY="${PWD:A}/${REPLY}"
+    fi
+    REPLY="${REPLY:A}"
+    return 0
+    ;;
+
+  worktrees)
+    local include_bare=0
+    [[ "${1:-}" == "--include-bare" ]] && include_bare=1
+
+    local REPLY=""
+    _wt-complete repo-dir || return 1
+    local git_dir="$REPLY"
+
+    local -a wt_branch_items=()
+    local -a wt_dir_items=()
+    local cur_path="" cur_branch="" cur_bare=0 cur_detached=0
+    local line="" base="" esc_path="" esc_base="" esc_branch="" label=""
+
+    while IFS= read -r -d '' line; do
+      if [[ -z "$line" ]]; then
+        if [[ -n "$cur_path" ]]; then
+          base="${cur_path:t}"
+          esc_path="${cur_path//:/\\:}"
+          esc_base="${base//:/\\:}"
+          if (( cur_bare )); then
+            if (( include_bare )); then
+              wt_dir_items+=("${esc_base}:(bare) ${esc_path}")
+            fi
+          elif [[ -n "$cur_branch" ]]; then
+            esc_branch="${cur_branch//:/\\:}"
+            wt_branch_items+=("${esc_branch}:${esc_path}")
+            if [[ "$base" != "$cur_branch" ]]; then
+              wt_dir_items+=("${esc_base}:${esc_branch} (${esc_path})")
+            fi
+          else
+            label="detached"
+            (( ! cur_detached )) && label="worktree"
+            wt_dir_items+=("${esc_base}:(${label}) ${esc_path}")
+          fi
+        fi
+        cur_path="" cur_branch="" cur_bare=0 cur_detached=0
+        continue
+      fi
+      case "$line" in
+        worktree\ *)          cur_path="${line#worktree }" ;;
+        branch\ refs/heads/*) cur_branch="${line#branch refs/heads/}" ;;
+        branch\ *)            cur_branch="${line#branch }" ;;
+        bare)                 cur_bare=1 ;;
+        detached)             cur_detached=1 ;;
+      esac
+    done < <(command git -C "$git_dir" worktree list --porcelain -z 2>/dev/null)
+
+    if [[ -n "$cur_path" ]]; then
+      base="${cur_path:t}"
+      esc_path="${cur_path//:/\\:}"
+      esc_base="${base//:/\\:}"
+      if (( cur_bare )); then
+        if (( include_bare )); then
+          wt_dir_items+=("${esc_base}:(bare) ${esc_path}")
+        fi
+      elif [[ -n "$cur_branch" ]]; then
+        esc_branch="${cur_branch//:/\\:}"
+        wt_branch_items+=("${esc_branch}:${esc_path}")
+        if [[ "$base" != "$cur_branch" ]]; then
+          wt_dir_items+=("${esc_base}:${esc_branch} (${esc_path})")
+        fi
+      else
+        label="detached"
+        (( ! cur_detached )) && label="worktree"
+        wt_dir_items+=("${esc_base}:(${label}) ${esc_path}")
+      fi
+    fi
+
+    local ret=1
+    if (( ${#wt_branch_items} > 0 )); then
+      _describe -t worktree-branches 'worktree branch' wt_branch_items && ret=0
+    fi
+    if (( ${#wt_dir_items} > 0 )); then
+      _describe -t worktree-dirs 'worktree directory' wt_dir_items && ret=0
+    fi
+    return $ret
+    ;;
+
+  branches)
+    local REPLY=""
+    _wt-complete repo-dir || return 1
+    local git_dir="$REPLY"
+
+    local -a local_branches=()
+    local -a remote_branches=()
+    local -A seen_local=()
+    local ref="" short="" remote=""
+
+    while IFS= read -r ref; do
+      [[ -z "$ref" ]] && continue
+      seen_local[$ref]=1
+      local_branches+=("${ref//:/\\:}:local branch")
+    done < <(command git -C "$git_dir" for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null)
+
+    while IFS= read -r ref; do
+      [[ -z "$ref" || "$ref" == refs/remotes/*/HEAD ]] && continue
+      ref="${ref#refs/remotes/}"
+      remote="${ref%%/*}"
+      short="${ref#*/}"
+      [[ "$short" == "$ref" ]] && continue
+      if [[ "$remote" == "origin" && -z "${seen_local[$short]:-}" ]]; then
+        remote_branches+=("${short//:/\\:}:remote branch (${ref})")
+      else
+        remote_branches+=("${ref//:/\\:}:remote branch")
+      fi
+    done < <(command git -C "$git_dir" for-each-ref --format='%(refname)' refs/remotes 2>/dev/null)
+
+    local ret=1
+    if (( ${#local_branches} > 0 )); then
+      _describe -t local-branches 'local branch' local_branches && ret=0
+    fi
+    if (( ${#remote_branches} > 0 )); then
+      _describe -t remote-branches 'remote branch' remote_branches && ret=0
+    fi
+    return $ret
+    ;;
+
+  refs)
+    local REPLY=""
+    _wt-complete repo-dir || return 1
+    local git_dir="$REPLY"
+
+    local -a ref_items=()
+    local ref=""
+
+    while IFS= read -r ref; do
+      [[ -z "$ref" ]] && continue
+      ref_items+=("${ref//:/\\:}:local branch")
+    done < <(command git -C "$git_dir" for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null)
+
+    while IFS= read -r ref; do
+      [[ -z "$ref" || "$ref" == refs/remotes/*/HEAD ]] && continue
+      ref="${ref#refs/remotes/}"
+      ref_items+=("${ref//:/\\:}:remote branch")
+    done < <(command git -C "$git_dir" for-each-ref --format='%(refname)' refs/remotes 2>/dev/null)
+
+    while IFS= read -r ref; do
+      [[ -z "$ref" ]] && continue
+      ref_items+=("${ref//:/\\:}:tag")
+    done < <(command git -C "$git_dir" for-each-ref --format='%(refname:short)' refs/tags 2>/dev/null)
+
+    if (( ${#ref_items} > 0 )); then
+      _describe -t git-refs 'git ref' ref_items
+      return $?
+    fi
+    return 1
+    ;;
+
+  remotes)
+    local REPLY=""
+    _wt-complete repo-dir || return 1
+    local git_dir="$REPLY"
+
+    local -a remotes=()
+    remotes=("${(@f)$(command git -C "$git_dir" remote 2>/dev/null)}")
+    remotes=(${remotes:#})
+    if (( ${#remotes} > 0 )); then
+      local -a remote_items=()
+      local r=""
+      for r in "${remotes[@]}"; do
+        remote_items+=("${r//:/\\:}:git remote")
+      done
+      _describe -t git-remotes 'remote' remote_items
+      return $?
+    fi
+    return 1
+    ;;
+
+  *)
+    return 1
+    ;;
+esac

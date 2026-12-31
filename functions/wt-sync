@@ -1,0 +1,204 @@
+# Fetch and prune remote refs (ensuring bare-repo fetch refspecs) and optionally fast-forward worktrees.
+emulate -L zsh
+setopt local_options extended_glob pipe_fail
+
+local remote="origin"
+local remote_explicit=0
+local fetch_all=0
+local prune=1
+local do_ff=0
+local repo_arg=""
+local -a positional=()
+local -a git_args=()
+
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      cat <<'EOF'
+Usage: wt-sync [options] [-- <git-fetch-args>...]
+
+Fetch and prune remote-tracking branches for the repository, ensuring
+remote.<name>.fetch is configured for bare repositories (consistent with
+gh-bare-clone). Optionally fast-forward clean worktrees that are behind
+their upstream.
+
+Options:
+  --remote <name>    Remote to fetch (default: origin)
+  --all              Fetch and prune all configured remotes
+  --no-prune         Do not prune deleted remote-tracking branches
+  --ff               Fast-forward clean worktrees strictly behind their upstream
+  -C, --repo <path>  Run against the repository at <path>
+  -h, --help         Show this help message
+
+Examples:
+  wt-sync
+  wt-sync --ff
+  wt-sync --all
+  wt-sync --remote upstream
+  wt-sync --repo widget.git --ff
+EOF
+      return 0
+      ;;
+    --remote)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "wt-sync: --remote requires a remote name"
+        return 2
+      fi
+      remote="$2"
+      remote_explicit=1
+      shift 2
+      ;;
+    --remote=*)
+      remote="${1#--remote=}"
+      if [[ -z "$remote" ]]; then
+        print -u2 -- "wt-sync: --remote requires a remote name"
+        return 2
+      fi
+      remote_explicit=1
+      shift
+      ;;
+    --all)
+      fetch_all=1
+      shift
+      ;;
+    --no-prune)
+      prune=0
+      shift
+      ;;
+    --ff)
+      do_ff=1
+      shift
+      ;;
+    -C|--repo)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "wt-sync: $1 requires a repository path"
+        return 2
+      fi
+      repo_arg="$2"
+      shift 2
+      ;;
+    --repo=*)
+      repo_arg="${1#--repo=}"
+      if [[ -z "$repo_arg" ]]; then
+        print -u2 -- "wt-sync: --repo requires a repository path"
+        return 2
+      fi
+      shift
+      ;;
+    --)
+      shift
+      git_args=("$@")
+      break
+      ;;
+    -*)
+      print -u2 -- "wt-sync: unknown option: $1"
+      print -u2 -- "Run 'wt-sync --help' for usage."
+      return 2
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if (( ${#positional} > 0 )); then
+  print -u2 -- "Usage: wt-sync [options] [-- <git-fetch-args>...]"
+  return 2
+fi
+
+if (( fetch_all && remote_explicit )); then
+  print -u2 -- "wt-sync: --all and --remote cannot be used together"
+  return 2
+fi
+
+if (( ! $+commands[git] )); then
+  print -u2 -- "wt-sync: git is required but was not found in PATH"
+  return 1
+fi
+
+(( $+functions[_wt-common] )) || autoload -Uz _wt-common
+
+local wt_common_dir="" wt_root_dir="" wt_is_bare=0 wt_base_dir="" wt_prefix=""
+if ! _wt-common resolve-repo "$repo_arg"; then
+  if [[ -n "$repo_arg" ]]; then
+    print -u2 -- "wt-sync: not a git repository: $repo_arg"
+  else
+    print -u2 -- "wt-sync: not inside a git repository (use -C/--repo <path> to specify one)"
+  fi
+  return 1
+fi
+
+local -a fetch_args=()
+(( prune )) && fetch_args+=(--prune)
+
+if (( fetch_all )); then
+  local -a remotes=("${(@f)$(command git -C "$wt_common_dir" remote 2>/dev/null)}")
+  local r=""
+  for r in "${remotes[@]}"; do
+    [[ -z "$r" ]] && continue
+    _wt-common ensure-fetch-refspec "$wt_common_dir" "$r" || return $?
+  done
+  command git -C "$wt_common_dir" fetch "${fetch_args[@]}" "${git_args[@]}" --all || return $?
+  print -- "Synced all remotes ($wt_common_dir)"
+else
+  if ! command git -C "$wt_common_dir" config --get "remote.${remote}.url" >/dev/null 2>&1; then
+    print -u2 -- "wt-sync: remote '$remote' is not configured"
+    return 1
+  fi
+  _wt-common ensure-fetch-refspec "$wt_common_dir" "$remote" || return $?
+  command git -C "$wt_common_dir" fetch "${fetch_args[@]}" "${git_args[@]}" "$remote" || return $?
+  command git -C "$wt_common_dir" remote set-head "$remote" --auto >/dev/null 2>&1 || true
+  print -- "Synced $remote ($wt_common_dir)"
+fi
+
+if (( ! do_ff )); then
+  return 0
+fi
+
+local -a wt_paths=() wt_heads=() wt_branches=() wt_bare=() wt_detached=() wt_locked=() wt_prunable=()
+_wt-common list-worktrees "$wt_common_dir"
+
+local overall_rc=0
+local i
+for (( i = 1; i <= ${#wt_paths}; i++ )); do
+  (( wt_bare[i] )) && continue
+  local wt_path="${wt_paths[i]}"
+  local wt_branch="${wt_branches[i]}"
+  [[ -z "$wt_branch" || ! -d "$wt_path" ]] && continue
+
+  if ! command git -C "$wt_path" rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
+    continue
+  fi
+
+  local counts="" ahead=0 behind=0
+  counts="$(command git -C "$wt_path" rev-list --left-right --count 'HEAD...@{u}' 2>/dev/null || true)"
+  [[ -z "$counts" ]] && continue
+  ahead="${counts%%[[:space:]]*}"
+  behind="${counts##*[[:space:]]}"
+
+  if (( behind == 0 )); then
+    continue
+  fi
+
+  if (( ahead > 0 )); then
+    print -- "Skipped diverged worktree $wt_branch ($wt_path): +${ahead}/-${behind}"
+    continue
+  fi
+
+  local dirty_out=""
+  dirty_out="$(command git -C "$wt_path" status --porcelain 2>/dev/null || true)"
+  if [[ -n "$dirty_out" ]]; then
+    print -- "Skipped dirty worktree $wt_branch ($wt_path): behind by $behind"
+    continue
+  fi
+
+  if command git -C "$wt_path" merge --ff-only --quiet '@{u}'; then
+    print -- "Fast-forwarded $wt_branch ($wt_path) by $behind commit(s)"
+  else
+    print -u2 -- "wt-sync: failed to fast-forward $wt_branch ($wt_path)"
+    overall_rc=1
+  fi
+done
+
+return $overall_rc
