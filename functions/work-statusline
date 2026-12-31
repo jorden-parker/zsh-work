@@ -1,0 +1,380 @@
+# Manage, customize, and preview the zsh-work terminal statusline.
+local _zw_caller_psubst=0
+[[ -o prompt_subst ]] && _zw_caller_psubst=1
+
+emulate -L zsh
+setopt local_options extended_glob pipe_fail no_sh_word_split
+
+local cmd=""
+local opt_style=""
+local opt_theme=""
+local opt_icons=""
+local opt_segments=""
+local opt_time=""
+local opt_threshold=""
+local opt_transient=""
+local opt_cols=""
+local opt_exit="0"
+local opt_duration=""
+local opt_raw=0
+local opt_demo=0
+local opt_save=0
+local has_setting_opts=0
+
+local -a positional=()
+
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      cat <<'EOF'
+Usage: work-statusline [command] [options]
+
+Manage, customize, and preview the zsh-work terminal statusline.
+
+Commands:
+  on [options]        Enable the statusline in the current shell (applies any options given)
+  off                 Disable the statusline and restore the previous prompt
+  status              Show current statusline state, settings, and config path (default)
+  set [options]       Update live settings (add --save to persist across shells)
+  preview [options]   Preview all styles and themes in the current terminal
+  render [options]    Print a single rendered statusline snapshot
+  reset [--save]      Reset settings to defaults (with --save, also remove saved config)
+  config              Print the saved configuration file path and contents
+
+Options:
+  --style <name>      Layout style: sleek, pill, compact, minimal (default: sleek)
+  --theme <name>      Color theme: nord, tokyo, gruvbox, mono (default: nord)
+  --icons <mode>      Icon set: unicode, nerd, ascii (default: unicode)
+  --segments <list>   Comma-separated segments or +/- tweaks (e.g. -time,+k8s,-cloud)
+  --time <fmt>        Clock format: 24h, 12h, seconds, off (default: 24h)
+  --threshold <sec>   Minimum command duration in seconds to display (default: 2)
+  --transient         Collapse previous prompts to a single symbol on Enter
+  --no-transient      Keep full statusline on previous prompts (default)
+  --save              Persist settings to ${XDG_CONFIG_HOME:-~/.config}/zsh-work/statusline.conf
+  --columns <n>       Terminal width override for render/preview
+  --exit <code>       Simulated exit code for render
+  --duration <sec>    Simulated command duration in seconds for render
+  --demo              Use sample git/worktree data for render/preview
+  --raw               Print raw zsh prompt escape string in render
+  -h, --help          Show this help message
+
+Segments:
+  identity, dir, git, worktree, status, duration, jobs, venv, aws, k8s, gcp, lang, time
+  Groups: cloud (aws,k8s,gcp), all
+
+Environment variables:
+  ZSH_WORK_STATUSLINE            auto (default), on/1, or off/0
+  ZSH_WORK_STATUSLINE_STYLE      sleek | pill | compact | minimal
+  ZSH_WORK_STATUSLINE_THEME      nord | tokyo | gruvbox | mono
+  ZSH_WORK_STATUSLINE_ICONS      unicode | nerd | ascii
+  ZSH_WORK_STATUSLINE_SEGMENTS   Comma-separated list or +/- modifiers
+  ZSH_WORK_STATUSLINE_TIME       24h | 12h | seconds | off
+  ZSH_WORK_STATUSLINE_THRESHOLD  Duration threshold in seconds
+  ZSH_WORK_STATUSLINE_TRANSIENT  0 | 1
+
+Examples:
+  work-statusline preview
+  work-statusline on --style pill --theme tokyo --save
+  work-statusline set --segments -time,-k8s --save
+  work-statusline set --icons nerd --transient --save
+  work-statusline off
+EOF
+      return 0
+      ;;
+    --style)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "work-statusline: --style requires a value (sleek, pill, compact, minimal)"
+        return 2
+      fi
+      opt_style="$2"; has_setting_opts=1; shift 2
+      ;;
+    --style=*)
+      opt_style="${1#--style=}"
+      if [[ -z "$opt_style" ]]; then
+        print -u2 -- "work-statusline: --style requires a value (sleek, pill, compact, minimal)"
+        return 2
+      fi
+      has_setting_opts=1; shift
+      ;;
+    --theme)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "work-statusline: --theme requires a value (nord, tokyo, gruvbox, mono)"
+        return 2
+      fi
+      opt_theme="$2"; has_setting_opts=1; shift 2
+      ;;
+    --theme=*)
+      opt_theme="${1#--theme=}"
+      if [[ -z "$opt_theme" ]]; then
+        print -u2 -- "work-statusline: --theme requires a value (nord, tokyo, gruvbox, mono)"
+        return 2
+      fi
+      has_setting_opts=1; shift
+      ;;
+    --icons)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "work-statusline: --icons requires a value (unicode, nerd, ascii)"
+        return 2
+      fi
+      opt_icons="$2"; has_setting_opts=1; shift 2
+      ;;
+    --icons=*)
+      opt_icons="${1#--icons=}"
+      if [[ -z "$opt_icons" ]]; then
+        print -u2 -- "work-statusline: --icons requires a value (unicode, nerd, ascii)"
+        return 2
+      fi
+      has_setting_opts=1; shift
+      ;;
+    --segments)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "work-statusline: --segments requires a comma-separated segment list"
+        return 2
+      fi
+      opt_segments="$2"; has_setting_opts=1; shift 2
+      ;;
+    --segments=*)
+      opt_segments="${1#--segments=}"
+      if [[ -z "$opt_segments" ]]; then
+        print -u2 -- "work-statusline: --segments requires a comma-separated segment list"
+        return 2
+      fi
+      has_setting_opts=1; shift
+      ;;
+    --time)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "work-statusline: --time requires a value (24h, 12h, seconds, off)"
+        return 2
+      fi
+      opt_time="$2"; has_setting_opts=1; shift 2
+      ;;
+    --time=*)
+      opt_time="${1#--time=}"
+      if [[ -z "$opt_time" ]]; then
+        print -u2 -- "work-statusline: --time requires a value (24h, 12h, seconds, off)"
+        return 2
+      fi
+      has_setting_opts=1; shift
+      ;;
+    --threshold)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "work-statusline: --threshold requires a number of seconds"
+        return 2
+      fi
+      opt_threshold="$2"; has_setting_opts=1; shift 2
+      ;;
+    --threshold=*)
+      opt_threshold="${1#--threshold=}"
+      if [[ -z "$opt_threshold" ]]; then
+        print -u2 -- "work-statusline: --threshold requires a number of seconds"
+        return 2
+      fi
+      has_setting_opts=1; shift
+      ;;
+    --transient)
+      opt_transient="1"; has_setting_opts=1; shift
+      ;;
+    --no-transient)
+      opt_transient="0"; has_setting_opts=1; shift
+      ;;
+    --save)
+      opt_save=1; shift
+      ;;
+    --columns)
+      if (( $# < 2 )) || [[ "$2" != <-> ]]; then
+        print -u2 -- "work-statusline: --columns requires a positive integer"
+        return 2
+      fi
+      opt_cols="$2"; shift 2
+      ;;
+    --columns=*)
+      opt_cols="${1#--columns=}"
+      if [[ "$opt_cols" != <-> ]]; then
+        print -u2 -- "work-statusline: --columns requires a positive integer"
+        return 2
+      fi
+      shift
+      ;;
+    --exit)
+      if (( $# < 2 )) || [[ "$2" != <-> ]]; then
+        print -u2 -- "work-statusline: --exit requires a non-negative integer"
+        return 2
+      fi
+      opt_exit="$2"; shift 2
+      ;;
+    --exit=*)
+      opt_exit="${1#--exit=}"
+      if [[ "$opt_exit" != <-> ]]; then
+        print -u2 -- "work-statusline: --exit requires a non-negative integer"
+        return 2
+      fi
+      shift
+      ;;
+    --duration)
+      if (( $# < 2 )) || [[ "$2" != <->(|.<->) ]]; then
+        print -u2 -- "work-statusline: --duration requires a non-negative number"
+        return 2
+      fi
+      opt_duration="$2"; shift 2
+      ;;
+    --duration=*)
+      opt_duration="${1#--duration=}"
+      if [[ "$opt_duration" != <->(|.<->) ]]; then
+        print -u2 -- "work-statusline: --duration requires a non-negative number"
+        return 2
+      fi
+      shift
+      ;;
+    --demo)
+      opt_demo=1; shift
+      ;;
+    --raw)
+      opt_raw=1; shift
+      ;;
+    --)
+      shift
+      positional+=("$@")
+      break
+      ;;
+    -*)
+      print -u2 -- "work-statusline: unknown option: $1"
+      print -u2 -- "Run 'work-statusline --help' for usage."
+      return 2
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if (( ${#positional} > 1 )); then
+  print -u2 -- "work-statusline: unexpected argument: ${positional[2]}"
+  print -u2 -- "Run 'work-statusline --help' for usage."
+  return 2
+fi
+
+if (( ${#positional} == 1 )); then
+  cmd="${positional[1]}"
+elif (( has_setting_opts || opt_save )); then
+  cmd="set"
+else
+  cmd="status"
+fi
+
+(( $+functions[_zw-statusline] )) || autoload -Uz _zw-statusline
+
+case "$cmd" in
+  on|enable)
+    [[ -n "$opt_style" ]]     && { _zw-statusline set-option style "$opt_style" || return $?; }
+    [[ -n "$opt_theme" ]]     && { _zw-statusline set-option theme "$opt_theme" || return $?; }
+    [[ -n "$opt_icons" ]]     && { _zw-statusline set-option icons "$opt_icons" || return $?; }
+    [[ -n "$opt_segments" ]]  && { _zw-statusline set-option segments "$opt_segments" || return $?; }
+    [[ -n "$opt_time" ]]      && { _zw-statusline set-option time "$opt_time" || return $?; }
+    [[ -n "$opt_threshold" ]] && { _zw-statusline set-option threshold "$opt_threshold" || return $?; }
+    [[ -n "$opt_transient" ]] && { _zw-statusline set-option transient "$opt_transient" || return $?; }
+    _zw-statusline enable "$_zw_caller_psubst" || return $?
+    if (( opt_save )); then
+      _zw-statusline save-config || return $?
+    fi
+    ;;
+
+  off|disable)
+    if (( has_setting_opts || opt_save )); then
+      print -u2 -- "work-statusline: 'off' does not accept configuration options"
+      return 2
+    fi
+    _zw-statusline disable || return $?
+    ;;
+
+  status)
+    if (( has_setting_opts || opt_save || opt_raw || opt_demo )); then
+      print -u2 -- "work-statusline: 'status' does not accept modification options"
+      return 2
+    fi
+    _zw-statusline status
+    ;;
+
+  set)
+    if (( ! has_setting_opts && ! opt_save )); then
+      print -u2 -- "work-statusline: 'set' requires at least one option (e.g. --style, --theme, --icons, --segments, --save)"
+      return 2
+    fi
+    [[ -n "$opt_style" ]]     && { _zw-statusline set-option style "$opt_style" || return $?; }
+    [[ -n "$opt_theme" ]]     && { _zw-statusline set-option theme "$opt_theme" || return $?; }
+    [[ -n "$opt_icons" ]]     && { _zw-statusline set-option icons "$opt_icons" || return $?; }
+    [[ -n "$opt_segments" ]]  && { _zw-statusline set-option segments "$opt_segments" || return $?; }
+    [[ -n "$opt_time" ]]      && { _zw-statusline set-option time "$opt_time" || return $?; }
+    [[ -n "$opt_threshold" ]] && { _zw-statusline set-option threshold "$opt_threshold" || return $?; }
+    [[ -n "$opt_transient" ]] && { _zw-statusline set-option transient "$opt_transient" || return $?; }
+    _zw-statusline refresh "$_zw_caller_psubst" || return $?
+    if (( opt_save )); then
+      _zw-statusline save-config || return $?
+    fi
+    ;;
+
+  reset)
+    if (( has_setting_opts )); then
+      print -u2 -- "work-statusline: 'reset' only accepts --save"
+      return 2
+    fi
+    _zw-statusline reset "$opt_save" || return $?
+    _zw-statusline refresh "$_zw_caller_psubst" || return $?
+    ;;
+
+  config)
+    local cfg_path=""
+    cfg_path="$(_zw-statusline config-path)"
+    print -r -- "$cfg_path"
+    if [[ -r "$cfg_path" ]]; then
+      print -r -- "---"
+      command cat "$cfg_path"
+    else
+      print -r -- "(no saved config file; using defaults and environment overrides)"
+    fi
+    ;;
+
+  render)
+    if [[ -n "$opt_style" ]] && [[ "$opt_style" != (sleek|pill|compact|minimal) ]]; then
+      print -u2 -- "work-statusline: invalid style '$opt_style' (expected: sleek, pill, compact, minimal)"
+      return 2
+    fi
+    if [[ -n "$opt_theme" ]] && [[ "$opt_theme" != (nord|tokyo|gruvbox|mono) ]]; then
+      print -u2 -- "work-statusline: invalid theme '$opt_theme' (expected: nord, tokyo, gruvbox, mono)"
+      return 2
+    fi
+    if [[ -n "$opt_icons" ]] && [[ "$opt_icons" != (unicode|nerd|ascii) ]]; then
+      print -u2 -- "work-statusline: invalid icon set '$opt_icons' (expected: unicode, nerd, ascii)"
+      return 2
+    fi
+    if [[ -n "$opt_time" || -n "$opt_segments" || -n "$opt_threshold" ]]; then
+      # Temporarily apply non-persistent render overrides in a subshell so live state isn't mutated.
+      (
+        [[ -n "$opt_segments" ]]  && { _zw-statusline set-option segments "$opt_segments" || exit $?; }
+        [[ -n "$opt_time" ]]      && { _zw-statusline set-option time "$opt_time" || exit $?; }
+        [[ -n "$opt_threshold" ]] && { _zw-statusline set-option threshold "$opt_threshold" || exit $?; }
+        _zw-statusline render "$opt_style" "$opt_theme" "$opt_icons" "$opt_cols" "$opt_exit" "$opt_duration" "$opt_raw" "$opt_demo"
+      )
+      return $?
+    fi
+    _zw-statusline render "$opt_style" "$opt_theme" "$opt_icons" "$opt_cols" "$opt_exit" "$opt_duration" "$opt_raw" "$opt_demo"
+    ;;
+
+  preview)
+    if [[ -n "$opt_theme" ]] && [[ "$opt_theme" != (nord|tokyo|gruvbox|mono) ]]; then
+      print -u2 -- "work-statusline: invalid theme '$opt_theme' (expected: nord, tokyo, gruvbox, mono)"
+      return 2
+    fi
+    if [[ -n "$opt_icons" ]] && [[ "$opt_icons" != (unicode|nerd|ascii) ]]; then
+      print -u2 -- "work-statusline: invalid icon set '$opt_icons' (expected: unicode, nerd, ascii)"
+      return 2
+    fi
+    _zw-statusline preview "$opt_cols" "$opt_icons" "$opt_theme" "$opt_demo"
+    ;;
+
+  *)
+    print -u2 -- "work-statusline: unknown command: $cmd"
+    print -u2 -- "Run 'work-statusline --help' for usage."
+    return 2
+    ;;
+esac

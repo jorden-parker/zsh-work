@@ -1,0 +1,2355 @@
+#autoload
+# Core engine for the zsh-work terminal statusline.
+# Subcommands:
+#   auto-init | enable | disable | status | render | preview |
+#   set | reset | config-path | load-config | save-config |
+#   preexec | precmd | transient-finish
+
+emulate -L zsh
+setopt local_options extended_glob pipe_fail no_sh_word_split
+
+local action="${1:-}"
+(( $# > 0 )) && shift
+
+# ---------------------------------------------------------------------------
+# Internal helpers (function-local via anonymous/nested names or prefixed)
+# ---------------------------------------------------------------------------
+
+# Define helper functions once to keep every precmd fast.
+if (( ! $+functions[_zw_sl_config_file] )); then
+
+_zw_sl_config_file() {
+  local base="${XDG_CONFIG_HOME:-$HOME/.config}"
+  REPLY="${base}/zsh-work/statusline.conf"
+}
+
+_zw_sl_default_segments() {
+  REPLY="identity,dir,git,worktree,status,duration,jobs,venv,aws,k8s,gcp,lang,time"
+}
+
+_zw_sl_all_segments() {
+  REPLY="identity,dir,git,worktree,status,duration,jobs,venv,aws,k8s,gcp,lang,time"
+}
+
+_zw_sl_is_valid_style() {
+  [[ "$1" == (sleek|pill|compact|minimal) ]]
+}
+
+_zw_sl_is_valid_theme() {
+  [[ "$1" == (nord|tokyo|gruvbox|mono) ]]
+}
+
+_zw_sl_is_valid_icons() {
+  [[ "$1" == (unicode|nerd|ascii) ]]
+}
+
+_zw_sl_is_valid_time() {
+  [[ "$1" == (24h|12h|seconds|off) ]]
+}
+
+_zw_sl_is_valid_segment() {
+  [[ "$1" == (identity|dir|git|worktree|status|duration|jobs|venv|aws|k8s|gcp|lang|time) ]]
+}
+
+_zw_sl_apply_segments_spec() {
+  # Args: <current_csv> <spec> -> sets REPLY, returns 0 or 2 on invalid segment
+  local current="$1"
+  local spec="$2"
+  local -a cur_list=()
+  local -a tokens=()
+  local tok="" seg="" mode=""
+
+  [[ -n "$current" ]] && cur_list=(${(s:,:)current})
+  tokens=(${(s:,:)spec})
+
+  # Check if spec is purely incremental (+/- prefixed) or a full replacement.
+  local incremental=1
+  for tok in "${tokens[@]}"; do
+    [[ -z "$tok" ]] && continue
+    if [[ "$tok" != [+-]* ]]; then
+      incremental=0
+      break
+    fi
+  done
+
+  if (( ! incremental )); then
+    cur_list=()
+  fi
+
+  local -A enabled=()
+  for seg in "${cur_list[@]}"; do
+    [[ -n "$seg" ]] && enabled[$seg]=1
+  done
+
+  for tok in "${tokens[@]}"; do
+    [[ -z "$tok" ]] && continue
+    mode="add"
+    seg="$tok"
+    if [[ "$tok" == +* ]]; then
+      mode="add"
+      seg="${tok#+}"
+    elif [[ "$tok" == -* ]]; then
+      mode="del"
+      seg="${tok#-}"
+    fi
+
+    if [[ "$seg" == "all" ]]; then
+      _zw_sl_all_segments
+      local -a all_segs=(${(s:,:)REPLY})
+      for seg in "${all_segs[@]}"; do
+        if [[ "$mode" == "del" ]]; then
+          unset "enabled[$seg]"
+        else
+          enabled[$seg]=1
+        fi
+      done
+      continue
+    elif [[ "$seg" == "cloud" ]]; then
+      for seg in aws k8s gcp; do
+        if [[ "$mode" == "del" ]]; then
+          unset "enabled[$seg]"
+        else
+          enabled[$seg]=1
+        fi
+      done
+      continue
+    fi
+
+    if ! _zw_sl_is_valid_segment "$seg"; then
+      print -u2 -- "work-statusline: unknown segment '$seg'"
+      print -u2 -- "Valid segments: identity, dir, git, worktree, status, duration, jobs, venv, aws, k8s, gcp, lang, time (or 'cloud', 'all')"
+      return 2
+    fi
+
+    if [[ "$mode" == "del" ]]; then
+      unset "enabled[$seg]"
+    else
+      enabled[$seg]=1
+    fi
+  done
+
+  # Preserve canonical ordering.
+  local all_csv=""
+  _zw_sl_all_segments
+  all_csv="$REPLY"
+  local -a ordered=()
+  for seg in ${(s:,:)all_csv}; do
+    (( ${+enabled[$seg]} )) && ordered+=("$seg")
+  done
+  REPLY="${(j:,:)ordered}"
+  return 0
+}
+
+_zw_sl_init_defaults() {
+  # Initialize global state variables once, seeding from saved config then env vars.
+  (( ${+_zw_sl_initialized} )) && return 0
+
+  typeset -g _zw_sl_initialized=1
+  typeset -g _zw_sl_active=0
+  typeset -g _zw_sl_owned_prompt=""
+  typeset -g _zw_sl_owned_rprompt=""
+  typeset -g _zw_sl_saved_prompt=""
+  typeset -g _zw_sl_saved_rprompt=""
+  typeset -g _zw_sl_cmd_running=0
+  typeset -g _zw_sl_cmd_start=""
+  typeset -g _zw_sl_last_duration=""
+  typeset -g _zw_sl_last_exit=0
+  typeset -g _zw_sl_transient_hooked=0
+  typeset -g _zw_sl_prev_line_finish=""
+  typeset -g _zw_sl_kube_cache_key=""
+  typeset -g _zw_sl_kube_cache_ctx=""
+  typeset -g _zw_sl_kube_cache_ns=""
+  typeset -gA _zw_sl_ver_cache=()
+
+  local REPLY=""
+  _zw_sl_default_segments
+  typeset -g _zw_sl_style="sleek"
+  typeset -g _zw_sl_theme="nord"
+  typeset -g _zw_sl_icons="unicode"
+  typeset -g _zw_sl_segments="$REPLY"
+  typeset -g _zw_sl_time="24h"
+  typeset -g _zw_sl_threshold="2"
+  typeset -g _zw_sl_transient="0"
+
+  # 1. Load persisted config file if present.
+  _zw_sl_load_config_file
+
+  # 2. Allow environment variables to override saved defaults.
+  if [[ -n "${ZSH_WORK_STATUSLINE_STYLE:-}" ]] && _zw_sl_is_valid_style "$ZSH_WORK_STATUSLINE_STYLE"; then
+    _zw_sl_style="$ZSH_WORK_STATUSLINE_STYLE"
+  fi
+  if [[ -n "${ZSH_WORK_STATUSLINE_THEME:-}" ]] && _zw_sl_is_valid_theme "$ZSH_WORK_STATUSLINE_THEME"; then
+    _zw_sl_theme="$ZSH_WORK_STATUSLINE_THEME"
+  fi
+  if [[ -n "${ZSH_WORK_STATUSLINE_ICONS:-}" ]] && _zw_sl_is_valid_icons "$ZSH_WORK_STATUSLINE_ICONS"; then
+    _zw_sl_icons="$ZSH_WORK_STATUSLINE_ICONS"
+  fi
+  if [[ -n "${ZSH_WORK_STATUSLINE_TIME:-}" ]] && _zw_sl_is_valid_time "$ZSH_WORK_STATUSLINE_TIME"; then
+    _zw_sl_time="$ZSH_WORK_STATUSLINE_TIME"
+  fi
+  if [[ -n "${ZSH_WORK_STATUSLINE_THRESHOLD:-}" && "$ZSH_WORK_STATUSLINE_THRESHOLD" == <->(|.<->) ]]; then
+    _zw_sl_threshold="$ZSH_WORK_STATUSLINE_THRESHOLD"
+  fi
+  if [[ -n "${ZSH_WORK_STATUSLINE_SEGMENTS:-}" ]]; then
+    local seg_reply=""
+    if _zw_sl_apply_segments_spec "$_zw_sl_segments" "$ZSH_WORK_STATUSLINE_SEGMENTS" 2>/dev/null; then
+      _zw_sl_segments="$REPLY"
+    fi
+  fi
+  case "${ZSH_WORK_STATUSLINE_TRANSIENT:-}" in
+    1|on|true|yes)  _zw_sl_transient="1" ;;
+    0|off|false|no) _zw_sl_transient="0" ;;
+  esac
+}
+
+_zw_sl_load_config_file() {
+  local REPLY=""
+  _zw_sl_config_file
+  local cfg="$REPLY"
+  [[ -r "$cfg" ]] || return 0
+
+  local line="" key="" val=""
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line##[[:space:]]#}"
+    line="${line%%[[:space:]]#}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key%%[[:space:]]#}"
+    val="${val##[[:space:]]#}"
+    # Strip matching surrounding quotes if present.
+    if [[ "$val" == \"*\" && ${#val} -ge 2 ]]; then
+      val="${val[2,-2]}"
+    elif [[ "$val" == \'*\' && ${#val} -ge 2 ]]; then
+      val="${val[2,-2]}"
+    fi
+    case "$key" in
+      style)
+        _zw_sl_is_valid_style "$val" && _zw_sl_style="$val"
+        ;;
+      theme)
+        _zw_sl_is_valid_theme "$val" && _zw_sl_theme="$val"
+        ;;
+      icons)
+        _zw_sl_is_valid_icons "$val" && _zw_sl_icons="$val"
+        ;;
+      time)
+        _zw_sl_is_valid_time "$val" && _zw_sl_time="$val"
+        ;;
+      threshold)
+        [[ "$val" == <->(|.<->) ]] && _zw_sl_threshold="$val"
+        ;;
+      segments)
+        _zw_sl_default_segments
+        local base_segs="$REPLY"
+        if _zw_sl_apply_segments_spec "$base_segs" "$val" 2>/dev/null; then
+          _zw_sl_segments="$REPLY"
+        fi
+        ;;
+      transient)
+        case "$val" in
+          1|on|true|yes)  _zw_sl_transient="1" ;;
+          0|off|false|no) _zw_sl_transient="0" ;;
+        esac
+        ;;
+    esac
+  done < "$cfg"
+}
+
+_zw_sl_save_config_file() {
+  local REPLY=""
+  _zw_sl_config_file
+  local cfg="$REPLY"
+  local cfg_dir="${cfg:h}"
+  command mkdir -p "$cfg_dir" || return 1
+
+  local tmp="${cfg}.tmp.$$"
+  {
+    print -r -- "# zsh-work statusline configuration"
+    print -r -- "style=${_zw_sl_style}"
+    print -r -- "theme=${_zw_sl_theme}"
+    print -r -- "icons=${_zw_sl_icons}"
+    print -r -- "time=${_zw_sl_time}"
+    print -r -- "threshold=${_zw_sl_threshold}"
+    print -r -- "transient=${_zw_sl_transient}"
+    print -r -- "segments=${_zw_sl_segments}"
+  } >| "$tmp" && command mv -f "$tmp" "$cfg"
+}
+
+_zw_sl_is_stock_prompt() {
+  # Return 0 if current PROMPT/PS1/RPROMPT and hooks look like unmodified shell defaults.
+  local p="${PROMPT:-${PS1:-}}"
+  local rp="${RPROMPT:-${RPS1:-}}"
+
+  [[ -n "$rp" ]] && return 1
+
+  # Check if another prompt framework hook is already installed.
+  local h=""
+  for h in "${precmd_functions[@]:-}"; do
+    case "$h" in
+      starship_precmd*|*p9k_precmd*|*p10k*|*_omp_precmd*|prompt_pure_precmd*|prompt_*_precmd*|*oh-my-posh*|powerline*)
+        return 1
+        ;;
+    esac
+  done
+
+  case "$p" in
+    ""|"%m%# "|"%n@%m %1~ %# "|"%n@%m:%~%# "|"%# "|"(%n@%m)[%h] %~ %# "|"%n@%m %~ %# ")
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+_zw_sl_escape() {
+  # Escape dynamic text for safe insertion into zsh PROMPT/RPROMPT.
+  # Args: <text> <prompt_subst_active: 0|1> -> sets REPLY
+  local s="$1"
+  local psubst="${2:-0}"
+  s="${s//\%/%%}"
+  if (( psubst )); then
+    s="${s//\\/\\\\}"
+    s="${s//\$/\\\$}"
+    s="${s//\`/\\\`}"
+  fi
+  REPLY="$s"
+}
+
+_zw_sl_is_prod_name() {
+  local -a match mbegin mend
+  local lower="${(L)1}"
+  [[ "$lower" =~ '(^|[-_.:/])(prod|prd|production|live)($|[-_.:/])' ]]
+}
+
+_zw_sl_color_mode() {
+  # Sets REPLY to: none | 16 | 256 | truecolor
+  if [[ -n "${NO_COLOR:-}" || "${TERM:-}" == "dumb" ]]; then
+    REPLY="none"
+    return 0
+  fi
+  if [[ "${COLORTERM:-}" == (truecolor|24bit) ]]; then
+    REPLY="truecolor"
+    return 0
+  fi
+  local cols=8
+  if zmodload zsh/terminfo 2>/dev/null && [[ -n "${terminfo[colors]:-}" ]]; then
+    cols="${terminfo[colors]}"
+  fi
+  if [[ "${TERM:-}" == *256color* ]] || (( cols >= 256 )); then
+    REPLY="256"
+    return 0
+  fi
+  REPLY="16"
+}
+
+_zw_sl_load_palette() {
+  # Populates caller-scoped associative array `pal` with semantic color codes
+  # (empty string in NO_COLOR mode).
+  local theme="$1"
+  local mode="$2"
+  pal=()
+
+  if [[ "$mode" == "none" ]]; then
+    pal=(
+      rule "" accent "" dir "" dir_root "" dir_ro ""
+      git_clean "" git_dirty "" git_op "" git_ahead "" git_behind ""
+      git_staged "" git_mod "" git_untracked "" git_conflict "" git_stash "" git_gone ""
+      wt "" bare "" ok "" err "" warn "" dur "" jobs ""
+      cloud "" prod "" lang "" venv "" ssh "" time "" muted ""
+      pill_bg "" pill_bg_alt "" pill_bg_err "" pill_bg_prod "" pill_fg ""
+    )
+    return 0
+  fi
+
+  if [[ "$mode" == "16" ]]; then
+    case "$theme" in
+      mono)
+        pal=(
+          rule "8" accent "white" dir "white" dir_root "white" dir_ro "yellow"
+          git_clean "white" git_dirty "yellow" git_op "red" git_ahead "white" git_behind "yellow"
+          git_staged "green" git_mod "yellow" git_untracked "8" git_conflict "red" git_stash "8" git_gone "red"
+          wt "8" bare "yellow" ok "white" err "red" warn "yellow" dur "8" jobs "yellow"
+          cloud "8" prod "red" lang "8" venv "8" ssh "yellow" time "8" muted "8"
+          pill_bg "black" pill_bg_alt "black" pill_bg_err "red" pill_bg_prod "red" pill_fg "white"
+        )
+        ;;
+      gruvbox)
+        pal=(
+          rule "8" accent "yellow" dir "cyan" dir_root "cyan" dir_ro "red"
+          git_clean "green" git_dirty "yellow" git_op "red" git_ahead "green" git_behind "red"
+          git_staged "green" git_mod "yellow" git_untracked "cyan" git_conflict "red" git_stash "magenta" git_gone "red"
+          wt "yellow" bare "magenta" ok "green" err "red" warn "yellow" dur "yellow" jobs "magenta"
+          cloud "cyan" prod "red" lang "green" venv "yellow" ssh "yellow" time "8" muted "8"
+          pill_bg "black" pill_bg_alt "black" pill_bg_err "red" pill_bg_prod "red" pill_fg "white"
+        )
+        ;;
+      tokyo)
+        pal=(
+          rule "8" accent "blue" dir "blue" dir_root "cyan" dir_ro "red"
+          git_clean "magenta" git_dirty "yellow" git_op "red" git_ahead "green" git_behind "red"
+          git_staged "green" git_mod "yellow" git_untracked "cyan" git_conflict "red" git_stash "magenta" git_gone "red"
+          wt "cyan" bare "yellow" ok "green" err "red" warn "yellow" dur "yellow" jobs "magenta"
+          cloud "cyan" prod "red" lang "blue" venv "green" ssh "yellow" time "8" muted "8"
+          pill_bg "black" pill_bg_alt "black" pill_bg_err "red" pill_bg_prod "red" pill_fg "white"
+        )
+        ;;
+      *) # nord
+        pal=(
+          rule "8" accent "cyan" dir "cyan" dir_root "blue" dir_ro "red"
+          git_clean "green" git_dirty "yellow" git_op "red" git_ahead "green" git_behind "red"
+          git_staged "green" git_mod "yellow" git_untracked "cyan" git_conflict "red" git_stash "magenta" git_gone "red"
+          wt "magenta" bare "yellow" ok "green" err "red" warn "yellow" dur "yellow" jobs "magenta"
+          cloud "blue" prod "red" lang "cyan" venv "green" ssh "yellow" time "8" muted "8"
+          pill_bg "black" pill_bg_alt "black" pill_bg_err "red" pill_bg_prod "red" pill_fg "white"
+        )
+        ;;
+    esac
+    return 0
+  fi
+
+  if [[ "$mode" == "truecolor" ]]; then
+    case "$theme" in
+      tokyo)
+        pal=(
+          rule "#414868" accent "#7AA2F7" dir "#7AA2F7" dir_root "#7DCFFF" dir_ro "#F7768E"
+          git_clean "#BB9AF7" git_dirty "#E0AF68" git_op "#F7768E" git_ahead "#9ECE6A" git_behind "#F7768E"
+          git_staged "#9ECE6A" git_mod "#E0AF68" git_untracked "#7DCFFF" git_conflict "#F7768E" git_stash "#BB9AF7" git_gone "#F7768E"
+          wt "#2AC3DE" bare "#E0AF68" ok "#9ECE6A" err "#F7768E" warn "#E0AF68" dur "#E0AF68" jobs "#BB9AF7"
+          cloud "#7DCFFF" prod "#F7768E" lang "#7AA2F7" venv "#9ECE6A" ssh "#FF9E64" time "#565F89" muted "#565F89"
+          pill_bg "#24283B" pill_bg_alt "#1F2335" pill_bg_err "#3B2028" pill_bg_prod "#3B2028" pill_fg "#C0CAF5"
+        )
+        ;;
+      gruvbox)
+        pal=(
+          rule "#504945" accent "#FABD2F" dir "#83A598" dir_root "#8EC07C" dir_ro "#FB4934"
+          git_clean "#B8BB26" git_dirty "#FABD2F" git_op "#FB4934" git_ahead "#B8BB26" git_behind "#FE8019"
+          git_staged "#B8BB26" git_mod "#FABD2F" git_untracked "#83A598" git_conflict "#FB4934" git_stash "#D3869B" git_gone "#FB4934"
+          wt "#FE8019" bare "#D3869B" ok "#B8BB26" err "#FB4934" warn "#FABD2F" dur "#FABD2F" jobs "#D3869B"
+          cloud "#83A598" prod "#FB4934" lang "#8EC07C" venv "#B8BB26" ssh "#FE8019" time "#928374" muted "#928374"
+          pill_bg "#3C3836" pill_bg_alt "#32302F" pill_bg_err "#4A2522" pill_bg_prod "#4A2522" pill_fg "#EBDBB2"
+        )
+        ;;
+      mono)
+        pal=(
+          rule "#4B5563" accent "#E5E7EB" dir "#D1D5DB" dir_root "#F9FAFB" dir_ro "#F59E0B"
+          git_clean "#E5E7EB" git_dirty "#FBBF24" git_op "#F87171" git_ahead "#D1D5DB" git_behind "#FBBF24"
+          git_staged "#A7F3D0" git_mod "#FBBF24" git_untracked "#9CA3AF" git_conflict "#F87171" git_stash "#9CA3AF" git_gone "#F87171"
+          wt "#9CA3AF" bare "#FBBF24" ok "#E5E7EB" err "#F87171" warn "#FBBF24" dur "#9CA3AF" jobs "#FBBF24"
+          cloud "#9CA3AF" prod "#F87171" lang "#9CA3AF" venv "#9CA3AF" ssh "#FBBF24" time "#6B7280" muted "#6B7280"
+          pill_bg "#27272A" pill_bg_alt "#1F2937" pill_bg_err "#3F1D21" pill_bg_prod "#3F1D21" pill_fg "#F3F4F6"
+        )
+        ;;
+      *) # nord
+        pal=(
+          rule "#4C566A" accent "#88C0D0" dir "#81A1C1" dir_root "#88C0D0" dir_ro "#BF616A"
+          git_clean "#A3BE8C" git_dirty "#EBCB8B" git_op "#BF616A" git_ahead "#A3BE8C" git_behind "#D08770"
+          git_staged "#A3BE8C" git_mod "#EBCB8B" git_untracked "#88C0D0" git_conflict "#BF616A" git_stash "#B48EAD" git_gone "#BF616A"
+          wt "#B48EAD" bare "#EBCB8B" ok "#A3BE8C" err "#BF616A" warn "#EBCB8B" dur "#EBCB8B" jobs "#B48EAD"
+          cloud "#81A1C1" prod "#BF616A" lang "#88C0D0" venv "#A3BE8C" ssh "#D08770" time "#616E88" muted "#616E88"
+          pill_bg "#2E3440" pill_bg_alt "#3B4252" pill_bg_err "#43282D" pill_bg_prod "#43282D" pill_fg "#ECEFF4"
+        )
+        ;;
+    esac
+    return 0
+  fi
+
+  # 256-color calibrated palettes (works in Terminal.app, tmux, iTerm2, Ghostty, etc.)
+  case "$theme" in
+    tokyo)
+      pal=(
+        rule "239" accent "111" dir "111" dir_root "117" dir_ro "204"
+        git_clean "141" git_dirty "221" git_op "204" git_ahead "150" git_behind "204"
+        git_staged "150" git_mod "221" git_untracked "117" git_conflict "204" git_stash "141" git_gone "204"
+        wt "44" bare "221" ok "150" err "204" warn "221" dur "221" jobs "141"
+        cloud "117" prod "204" lang "111" venv "150" ssh "215" time "242" muted "242"
+        pill_bg "236" pill_bg_alt "235" pill_bg_err "52" pill_bg_prod "52" pill_fg "189"
+      )
+      ;;
+    gruvbox)
+      pal=(
+        rule "239" accent "214" dir "109" dir_root "108" dir_ro "167"
+        git_clean "142" git_dirty "214" git_op "167" git_ahead "142" git_behind "208"
+        git_staged "142" git_mod "214" git_untracked "109" git_conflict "167" git_stash "175" git_gone "167"
+        wt "208" bare "175" ok "142" err "167" warn "214" dur "214" jobs "175"
+        cloud "109" prod "167" lang "108" venv "142" ssh "208" time "245" muted "245"
+        pill_bg "237" pill_bg_alt "236" pill_bg_err "52" pill_bg_prod "52" pill_fg "223"
+      )
+      ;;
+    mono)
+      pal=(
+        rule "240" accent "254" dir "252" dir_root "255" dir_ro "214"
+        git_clean "253" git_dirty "221" git_op "203" git_ahead "252" git_behind "221"
+        git_staged "151" git_mod "221" git_untracked "246" git_conflict "203" git_stash "246" git_gone "203"
+        wt "247" bare "221" ok "254" err "203" warn "221" dur "247" jobs "221"
+        cloud "247" prod "203" lang "247" venv "247" ssh "221" time "243" muted "243"
+        pill_bg "236" pill_bg_alt "235" pill_bg_err "52" pill_bg_prod "52" pill_fg "255"
+      )
+      ;;
+    *) # nord
+      pal=(
+        rule "240" accent "110" dir "110" dir_root "116" dir_ro "167"
+        git_clean "150" git_dirty "222" git_op "167" git_ahead "150" git_behind "173"
+        git_staged "150" git_mod "222" git_untracked "116" git_conflict "167" git_stash "139" git_gone "167"
+        wt "139" bare "222" ok "150" err "167" warn "222" dur "222" jobs "139"
+        cloud "110" prod "167" lang "116" venv "150" ssh "173" time "243" muted "243"
+        pill_bg "236" pill_bg_alt "237" pill_bg_err "52" pill_bg_prod "52" pill_fg "254"
+      )
+      ;;
+  esac
+}
+
+_zw_sl_load_icons() {
+  # Populates caller-scoped associative array `ic`.
+  local mode="$1"
+  ic=()
+  case "$mode" in
+    ascii)
+      ic=(
+        top_left ",-" bot_left "\`-" rule "-" prompt ">" root "#"
+        branch "@" detached "#" wt "wt" bare "bare" clean "ok"
+        ahead "^" behind "v" stash "*" conflict "=" gone "gone"
+        err "x" jobs "jobs:" ro "[ro]" sep "|" ssh "ssh:"
+        k8s "k8s:" aws "aws:" gcp "gcp:" venv "venv:"
+        node "node:" go "go:" rust "rs:" py "py:" tf "tf:"
+        dur "" time "" ellip "..." pill_l "" pill_r ""
+      )
+      ;;
+    nerd)
+      ic=(
+        top_left "╭─" bot_left "╰─" rule "─" prompt "❯" root "#"
+        branch $'\uf418' detached $'\uf417' wt $'\uf097' bare $'\uf1d3' clean "✓"
+        ahead "↑" behind "↓" stash "≡" conflict "×" gone "gone"
+        err "✗" jobs "⚙" ro $'\uf023' sep "·" ssh $'\uf489'
+        k8s $'\U000f10fe' aws $'\uf270' gcp $'\U000f02ad' venv $'\ue73c'
+        node $'\ue718' go $'\ue627' rust $'\ue7a8' py $'\ue73c' tf $'\U000f1062'
+        dur $'\uf252' time $'\uf017' ellip "…" pill_l $'\ue0b6' pill_r $'\ue0b4'
+      )
+      ;;
+    *) # unicode (default — universal width-1 glyphs, no Nerd Font required)
+      ic=(
+        top_left "╭─" bot_left "╰─" rule "─" prompt "❯" root "#"
+        branch "⎇" detached "◈" wt "◇" bare "◇" clean "✓"
+        ahead "↑" behind "↓" stash "≡" conflict "×" gone "gone"
+        err "✗" jobs "⚙" ro "⊘" sep "·" ssh "↗"
+        k8s "k8s:" aws "aws:" gcp "gcp:" venv "py:"
+        node "node:" go "go:" rust "rs:" py "py:" tf "tf:"
+        dur "" time "" ellip "…" pill_l "" pill_r ""
+      )
+      ;;
+  esac
+}
+
+_zw_sl_join() {
+  # Join arguments with separator $1 -> sets REPLY (avoids parameter flag expansion quirks).
+  local sep="$1"
+  shift
+  REPLY=""
+  local item="" first=1
+  for item in "$@"; do
+    if (( first )); then
+      REPLY="$item"
+      first=0
+    else
+      REPLY+="${sep}${item}"
+    fi
+  done
+}
+
+_zw_sl_repeat() {
+  # Repeat character $2 exactly $1 times -> sets REPLY.
+  local count="$1"
+  local ch="$2"
+  if (( count <= 0 )); then
+    REPLY=""
+    return 0
+  fi
+  local buf="${(l:${count}:: :)}"
+  REPLY="${buf// /$ch}"
+}
+
+_zw_sl_fg() {
+  # Wrap text in foreground color (and optional bold).
+  # Args: <color_key> <text> [bold: 0|1] -> sets REPLY
+  local col="${pal[$1]:-}"
+  local txt="$2"
+  local bold="${3:-0}"
+  if [[ -z "$col" ]]; then
+    if (( bold )) && [[ "$color_mode" != "none" ]]; then
+      REPLY="%B${txt}%b"
+    else
+      REPLY="$txt"
+    fi
+    return 0
+  fi
+  if (( bold )); then
+    REPLY="%B%F{${col}}${txt}%f%b"
+  else
+    REPLY="%F{${col}}${txt}%f"
+  fi
+}
+
+_zw_sl_format_duration() {
+  # Args: <float_seconds> -> sets REPLY
+  local raw="$1"
+  integer ms=$(( raw * 1000.0 + 0.5 ))
+  if (( ms < 1000 )); then
+    REPLY="${ms}ms"
+    return 0
+  fi
+  local total_s=$(( ms / 1000 ))
+  if (( total_s < 60 )); then
+    local tenths=$(( (ms + 50) / 100 ))
+    local whole=$(( tenths / 10 ))
+    local frac=$(( tenths % 10 ))
+    if (( frac == 0 )); then
+      REPLY="${whole}s"
+    else
+      REPLY="${whole}.${frac}s"
+    fi
+    return 0
+  fi
+  local mins=$(( total_s / 60 ))
+  local secs=$(( total_s % 60 ))
+  if (( mins < 60 )); then
+    if (( secs > 0 )); then
+      REPLY="${mins}m ${secs}s"
+    else
+      REPLY="${mins}m"
+    fi
+    return 0
+  fi
+  local hrs=$(( mins / 60 ))
+  mins=$(( mins % 60 ))
+  REPLY="${hrs}h ${mins}m"
+}
+
+_zw_sl_format_exit() {
+  # Args: <exit_code> -> sets REPLY
+  local code="$1"
+  if (( code > 128 && code <= 128 + ${#signals} )); then
+    local sig_idx=$(( code - 128 + 1 ))
+    local sig_name="${signals[$sig_idx]:-}"
+    if [[ -n "$sig_name" ]]; then
+      REPLY="${code} ${sig_name}"
+      return 0
+    fi
+  fi
+  REPLY="$code"
+}
+
+# ---------------------------------------------------------------------------
+# Pure-zsh collectors (zero-fork outside git repos!)
+# ---------------------------------------------------------------------------
+
+_zw_sl_find_git_repo() {
+  # Pure-zsh walk-up to detect repo root, git_dir, git_common_dir, bare, linked worktree,
+  # and worktree count with zero forks in the common case.
+  # Sets caller-scoped:
+  #   g_in_repo g_is_bare g_in_git_dir g_is_linked_wt g_wt_root g_git_dir g_common_dir g_wt_count
+  g_in_repo=0
+  g_is_bare=0
+  g_in_git_dir=0
+  g_is_linked_wt=0
+  g_wt_root=""
+  g_git_dir=""
+  g_common_dir=""
+  g_wt_count=0
+
+  local cur="${PWD:A}"
+  local prev=""
+  local line="" gd="" cd_rel=""
+
+  while true; do
+    if [[ -d "$cur/.git" && -f "$cur/.git/HEAD" ]]; then
+      g_in_repo=1
+      g_wt_root="$cur"
+      g_git_dir="$cur/.git"
+      g_common_dir="$cur/.git"
+      break
+    elif [[ -f "$cur/.git" ]]; then
+      line=""
+      IFS= read -r line < "$cur/.git" 2>/dev/null || line=""
+      if [[ "$line" == "gitdir: "* ]]; then
+        gd="${line#gitdir: }"
+        if [[ "$gd" != /* ]]; then
+          gd="${cur}/${gd}"
+        fi
+        gd="${gd:A}"
+        g_in_repo=1
+        g_wt_root="$cur"
+        g_git_dir="$gd"
+        if [[ -f "$gd/commondir" ]]; then
+          cd_rel=""
+          IFS= read -r cd_rel < "$gd/commondir" 2>/dev/null || cd_rel=""
+          if [[ "$cd_rel" == /* ]]; then
+            g_common_dir="${cd_rel:A}"
+          else
+            g_common_dir="${gd}/${cd_rel}"
+            g_common_dir="${g_common_dir:A}"
+          fi
+          if [[ -f "$gd/gitdir" ]]; then
+            g_is_linked_wt=1
+          fi
+        else
+          g_common_dir="$gd"
+          # Handle .bare container layout where <project>/.git points to <project>/.bare
+          if [[ -f "$gd/config" ]]; then
+            local cfg_content=""
+            cfg_content="$(<"$gd/config")" 2>/dev/null || cfg_content=""
+            if [[ "$cfg_content" == *[[:space:]]bare[[:space:]]#=[[:space:]]#true* ]]; then
+              g_is_bare=1
+              g_wt_root="$cur"
+            fi
+          fi
+        fi
+        break
+      fi
+    elif [[ -f "$cur/HEAD" && -d "$cur/objects" && -d "$cur/refs" ]]; then
+      g_in_repo=1
+      g_git_dir="$cur"
+      g_common_dir="$cur"
+      if [[ "${cur:t}" == ".git" && -d "${cur:h}" ]]; then
+        # Inside a non-bare repo's .git metadata directory
+        local cfg_content=""
+        cfg_content="$(<"$cur/config")" 2>/dev/null || cfg_content=""
+        if [[ "$cfg_content" == *[[:space:]]bare[[:space:]]#=[[:space:]]#true* ]]; then
+          g_is_bare=1
+          g_wt_root="$cur"
+        else
+          g_in_git_dir=1
+          g_wt_root="${cur:h}"
+        fi
+      else
+        g_is_bare=1
+        g_wt_root="$cur"
+      fi
+      break
+    fi
+
+    prev="$cur"
+    cur="${cur:h}"
+    [[ "$cur" == "$prev" ]] && break
+  done
+
+  (( ! g_in_repo )) && return 0
+
+  # Count active worktrees in pure zsh (zero forks).
+  local -a wt_entries=()
+  if [[ -d "$g_common_dir/worktrees" ]]; then
+    wt_entries=("$g_common_dir"/worktrees/*(N/))
+  fi
+  local linked_count=${#wt_entries}
+
+  local common_is_bare=$g_is_bare
+  if (( ! common_is_bare )) && [[ -f "$g_common_dir/config" ]]; then
+    local cfg_text=""
+    cfg_text="$(<"$g_common_dir/config")" 2>/dev/null || cfg_text=""
+    if [[ "$cfg_text" == *[[:space:]]bare[[:space:]]#=[[:space:]]#true* ]]; then
+      common_is_bare=1
+    fi
+  fi
+
+  if (( common_is_bare )); then
+    g_wt_count=$linked_count
+  else
+    g_wt_count=$(( linked_count + 1 ))
+  fi
+}
+
+_zw_sl_collect_git() {
+  # Populates caller-scoped git fields using pure-zsh + single `git --no-optional-locks status`.
+  g_branch="" g_oid="" g_detached=0 g_unborn=0 g_upstream="" g_gone=0
+  g_ahead=0 g_behind=0 g_staged=0 g_modified=0 g_untracked=0 g_conflicts=0
+  g_stash=0 g_op=""
+
+  (( ! g_in_repo )) && return 0
+
+  # Bare repo or inside .git metadata directory: read HEAD directly (0 forks).
+  if (( g_is_bare || g_in_git_dir )); then
+    if [[ -r "$g_git_dir/HEAD" ]]; then
+      local head_line=""
+      IFS= read -r head_line < "$g_git_dir/HEAD" 2>/dev/null || head_line=""
+      if [[ "$head_line" == "ref: refs/heads/"* ]]; then
+        g_branch="${head_line#ref: refs/heads/}"
+      elif [[ "$head_line" == "ref: "* ]]; then
+        g_branch="${head_line#ref: }"
+      elif [[ -n "$head_line" ]]; then
+        g_detached=1
+        g_oid="${head_line:0:7}"
+      fi
+    fi
+    return 0
+  fi
+
+  # Detect in-progress git operations in pure zsh (0 forks).
+  if [[ -d "$g_git_dir/rebase-merge" ]]; then
+    local step="" total=""
+    [[ -r "$g_git_dir/rebase-merge/msgnum" ]] && IFS= read -r step < "$g_git_dir/rebase-merge/msgnum"
+    [[ -r "$g_git_dir/rebase-merge/end" ]] && IFS= read -r total < "$g_git_dir/rebase-merge/end"
+    if [[ -n "$step" && -n "$total" ]]; then
+      g_op="REBASE ${step}/${total}"
+    else
+      g_op="REBASE"
+    fi
+  elif [[ -d "$g_git_dir/rebase-apply" ]]; then
+    local step="" total=""
+    [[ -r "$g_git_dir/rebase-apply/next" ]] && IFS= read -r step < "$g_git_dir/rebase-apply/next"
+    [[ -r "$g_git_dir/rebase-apply/last" ]] && IFS= read -r total < "$g_git_dir/rebase-apply/last"
+    if [[ -f "$g_git_dir/rebase-apply/rebasing" ]]; then
+      g_op="REBASE${step:+ ${step}/${total}}"
+    elif [[ -f "$g_git_dir/rebase-apply/applying" ]]; then
+      g_op="AM${step:+ ${step}/${total}}"
+    else
+      g_op="AM/REBASE"
+    fi
+  elif [[ -f "$g_git_dir/MERGE_HEAD" ]]; then
+    g_op="MERGE"
+  elif [[ -f "$g_git_dir/CHERRY_PICK_HEAD" ]]; then
+    g_op="CHERRY-PICK"
+  elif [[ -f "$g_git_dir/REVERT_HEAD" ]]; then
+    g_op="REVERT"
+  elif [[ -f "$g_git_dir/BISECT_LOG" ]]; then
+    g_op="BISECT"
+  fi
+
+  # Count stashes in pure zsh (0 forks).
+  if [[ -r "$g_common_dir/logs/refs/stash" ]]; then
+    local -a stash_lines=("${(@f)$(<"$g_common_dir/logs/refs/stash")}")
+    stash_lines=(${stash_lines:#})
+    g_stash=${#stash_lines}
+  fi
+
+  # Single fast git call (--no-optional-locks prevents index.lock contention).
+  if (( ! $+commands[git] )); then
+    return 0
+  fi
+
+  local -a git_cmd=(command git --no-optional-locks status --porcelain=v2 --branch)
+  if [[ "${ZSH_WORK_STATUSLINE_GIT_UNTRACKED:-1}" == "0" ]]; then
+    git_cmd+=(--untracked-files=no)
+  fi
+
+  local has_ab=0
+  local line="" xy="" x="" y="" ab=""
+  while IFS= read -r line; do
+    case "$line" in
+      "# branch.oid (initial)")
+        g_unborn=1
+        ;;
+      "# branch.oid "*)
+        g_oid="${${line#\# branch.oid }:0:7}"
+        ;;
+      "# branch.head (detached)")
+        g_detached=1
+        ;;
+      "# branch.head "*)
+        g_branch="${line#\# branch.head }"
+        ;;
+      "# branch.upstream "*)
+        g_upstream="${line#\# branch.upstream }"
+        ;;
+      "# branch.ab "*)
+        has_ab=1
+        ab="${line#\# branch.ab }"
+        local ab_a="${ab%% *}"
+        local ab_b="${ab##* }"
+        g_ahead="${ab_a#+}"
+        g_behind="${ab_b#-}"
+        [[ "$g_ahead" == <-> ]] || g_ahead=0
+        [[ "$g_behind" == <-> ]] || g_behind=0
+        ;;
+      1\ *|2\ *)
+        xy="${line[3,4]}"
+        x="${xy[1]}"
+        y="${xy[2]}"
+        [[ "$x" != "." && "$x" != " " ]] && (( g_staged++ ))
+        [[ "$y" != "." && "$y" != " " ]] && (( g_modified++ ))
+        ;;
+      u\ *)
+        (( g_conflicts++ ))
+        ;;
+      \?\ *)
+        (( g_untracked++ ))
+        ;;
+    esac
+  done < <("${git_cmd[@]}" 2>/dev/null)
+
+  if [[ -n "$g_upstream" && ! has_ab && ! g_unborn ]]; then
+    g_gone=1
+  fi
+}
+
+_zw_sl_collect_k8s() {
+  # Pure-zsh kubeconfig parser with mtime caching (zero kubectl forks).
+  # Sets caller-scoped: k8s_ctx k8s_ns
+  k8s_ctx=""
+  k8s_ns=""
+
+  local cfg_list="${KUBECONFIG:-$HOME/.kube/config}"
+  local cfg="" found=""
+  for cfg in ${(s.:.)cfg_list}; do
+    [[ -n "$cfg" && -r "$cfg" ]] || continue
+    found="$cfg"
+    break
+  done
+  [[ -n "$found" ]] || return 0
+
+  local mtime=""
+  if zmodload -F zsh/stat b:zstat 2>/dev/null; then
+    local -A st=()
+    zstat -H st "$found" 2>/dev/null && mtime="${st[mtime]:-}"
+  fi
+  local cache_key="${found}:${mtime}"
+  if [[ -n "$mtime" && "$cache_key" == "${_zw_sl_kube_cache_key:-}" ]]; then
+    k8s_ctx="${_zw_sl_kube_cache_ctx:-}"
+    k8s_ns="${_zw_sl_kube_cache_ns:-}"
+    return 0
+  fi
+
+  local line="" ctx="" in_contexts=0 cur_name="" cur_ns=""
+  local -A ctx_ns_map=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == current-context:* ]]; then
+      if (( in_contexts )); then
+        [[ -n "$cur_name" && -n "$cur_ns" ]] && ctx_ns_map[$cur_name]="$cur_ns"
+        in_contexts=0
+      fi
+      ctx="${line#current-context:}"
+      ctx="${ctx##[[:space:]]#}"
+      ctx="${ctx%%[[:space:]]#}"
+      ctx="${ctx#[\"\']}"
+      ctx="${ctx%[\"\']}"
+    elif [[ "$line" == contexts:* ]]; then
+      in_contexts=1
+      cur_name=""
+      cur_ns=""
+    elif (( in_contexts )); then
+      # New top-level YAML key ends the contexts list (must not start with space or '-').
+      if [[ "$line" == [A-Za-z_][A-Za-z0-9_-]#:* ]]; then
+        [[ -n "$cur_name" && -n "$cur_ns" ]] && ctx_ns_map[$cur_name]="$cur_ns"
+        in_contexts=0
+        continue
+      fi
+
+      # New YAML list item under contexts: flush previous entry before parsing this line.
+      if [[ "$line" == [[:space:]]#-[[:space:]]* ]]; then
+        [[ -n "$cur_name" && -n "$cur_ns" ]] && ctx_ns_map[$cur_name]="$cur_ns"
+        cur_name=""
+        cur_ns=""
+      fi
+
+      local trimmed="${line##[[:space:]]#}"
+      [[ "$trimmed" == -[[:space:]]* ]] && trimmed="${trimmed##-[[:space:]]#}"
+      if [[ "$trimmed" == name:* ]]; then
+        # Only accept context-entry name (indent <= 4), not nested fields.
+        local lead="${line%%[^[:space:]\-]*}"
+        if (( ${#lead} <= 4 )); then
+          local nval="${trimmed#name:}"
+          nval="${nval##[[:space:]]#}"
+          nval="${nval%%[[:space:]]#}"
+          nval="${nval#[\"\']}"
+          nval="${nval%[\"\']}"
+          cur_name="$nval"
+        fi
+      elif [[ "$trimmed" == namespace:* ]]; then
+        local nsval="${trimmed#namespace:}"
+        nsval="${nsval##[[:space:]]#}"
+        nsval="${nsval%%[[:space:]]#}"
+        nsval="${nsval#[\"\']}"
+        nsval="${nsval%[\"\']}"
+        cur_ns="$nsval"
+      fi
+    fi
+  done < "$found"
+
+  if (( in_contexts )) && [[ -n "$cur_name" && -n "$cur_ns" ]]; then
+    ctx_ns_map[$cur_name]="$cur_ns"
+  fi
+
+  k8s_ctx="$ctx"
+  k8s_ns="${ctx_ns_map[$ctx]:-}"
+  if [[ -n "$mtime" ]]; then
+    _zw_sl_kube_cache_key="$cache_key"
+    _zw_sl_kube_cache_ctx="$k8s_ctx"
+    _zw_sl_kube_cache_ns="$k8s_ns"
+  fi
+}
+
+_zw_sl_cached_tool_version() {
+  # Args: <tool: node|go|rustc> -> sets REPLY (e.g. 22.11, 1.24, 1.85) or empty.
+  # Never invokes slow version-manager shims; caches real binaries by resolved path + mtime.
+  local -a match mbegin mend
+  local tool="$1"
+  REPLY=""
+
+  if [[ "$tool" == "node" ]]; then
+    if [[ -n "${NODE_VERSION:-}" ]]; then
+      REPLY="${NODE_VERSION#v}"
+      return 0
+    elif [[ -n "${NVM_BIN:-}" && "$NVM_BIN" =~ '/versions/node/v?([0-9]+\.[0-9]+)' ]]; then
+      REPLY="${match[1]}"
+      return 0
+    fi
+  fi
+
+  local bin="${commands[$tool]:-}"
+  [[ -n "$bin" && -x "$bin" ]] || return 0
+  # Skip slow shims (asdf/mise/pyenv/rbenv/nodenv) to guarantee instant prompts.
+  [[ "$bin" == */shims/* ]] && return 0
+
+  local real_bin="${bin:A}"
+  local mtime=""
+  if zmodload -F zsh/stat b:zstat 2>/dev/null; then
+    local -A st=()
+    zstat -H st "$real_bin" 2>/dev/null && mtime="${st[mtime]:-}"
+  fi
+  local key="${tool}:${real_bin}:${mtime}"
+  if (( ${+_zw_sl_ver_cache[$key]} )); then
+    REPLY="${_zw_sl_ver_cache[$key]}"
+    return 0
+  fi
+
+  local raw="" ver=""
+  case "$tool" in
+    node)
+      raw="$(command "$real_bin" -v 2>/dev/null)" || raw=""
+      raw="${raw#v}"
+      [[ "$raw" =~ '^([0-9]+\.[0-9]+)' ]] && ver="${match[1]}"
+      ;;
+    go)
+      raw="$(command "$real_bin" version 2>/dev/null)" || raw=""
+      [[ "$raw" =~ 'go([0-9]+\.[0-9]+)' ]] && ver="${match[1]}"
+      ;;
+    rustc)
+      raw="$(command "$real_bin" --version 2>/dev/null)" || raw=""
+      [[ "$raw" =~ 'rustc ([0-9]+\.[0-9]+)' ]] && ver="${match[1]}"
+      ;;
+  esac
+
+  _zw_sl_ver_cache[$key]="$ver"
+  REPLY="$ver"
+}
+
+_zw_sl_collect_langs() {
+  # Detect contextual project toolchains in current dir or git repo root.
+  # Sets caller-scoped array `lang_items` (entries like "node:22.11", "go:1.24").
+  lang_items=()
+  local root="${g_wt_root:-$PWD}"
+  local REPLY=""
+
+  if [[ -f "$PWD/package.json" || -f "$PWD/.nvmrc" || -f "$root/package.json" || -f "$root/.nvmrc" ]]; then
+    _zw_sl_cached_tool_version node
+    [[ -n "$REPLY" ]] && lang_items+=("${ic[node]}${REPLY}")
+  fi
+  if [[ -f "$PWD/go.mod" || -f "$root/go.mod" ]]; then
+    _zw_sl_cached_tool_version go
+    [[ -n "$REPLY" ]] && lang_items+=("${ic[go]}${REPLY}")
+  fi
+  if [[ -f "$PWD/Cargo.toml" || -f "$root/Cargo.toml" ]]; then
+    _zw_sl_cached_tool_version rustc
+    [[ -n "$REPLY" ]] && lang_items+=("${ic[rust]}${REPLY}")
+  fi
+  if [[ -n "${TF_WORKSPACE:-}" ]]; then
+    lang_items+=("${ic[tf]}${TF_WORKSPACE}")
+  elif [[ -d "$PWD/.terraform" && -r "$PWD/.terraform/environment" ]]; then
+    local tfw=""
+    IFS= read -r tfw < "$PWD/.terraform/environment" 2>/dev/null || tfw=""
+    [[ -n "$tfw" && "$tfw" != "default" ]] && lang_items+=("${ic[tf]}${tfw}")
+  fi
+}
+
+_zw_sl_format_dir() {
+  # Smart path formatter with ~ collapsing, repo-root emphasis, and responsive fish-style truncation.
+  # Args: <max_len> <psubst> -> sets caller-scoped `dir_plain` and `dir_fmt`
+  local max_len="${1:-48}"
+  local psubst="${2:-0}"
+
+  local disp="${PWD}"
+  local home_real="${HOME:A}"
+  local pwd_real="${PWD:A}"
+
+  if [[ "$disp" == "$HOME" ]]; then
+    disp="~"
+  elif [[ "$disp" == "$HOME/"* ]]; then
+    disp="~/${disp#$HOME/}"
+  elif [[ "$pwd_real" == "$home_real" ]]; then
+    disp="~"
+  elif [[ "$pwd_real" == "$home_real/"* ]]; then
+    disp="~/${pwd_real#$home_real/}"
+  fi
+
+  # Determine repo/worktree root display name for visual anchoring.
+  local repo_disp=""
+  if (( g_in_repo )) && [[ -n "$g_wt_root" ]]; then
+    if [[ "$g_wt_root" == "$home_real" ]]; then
+      repo_disp="~"
+    elif [[ "$g_wt_root" == "$home_real/"* ]]; then
+      repo_disp="~/${g_wt_root#$home_real/}"
+    else
+      repo_disp="$g_wt_root"
+    fi
+  fi
+
+  # Truncate middle components if exceeding max_len.
+  if (( ${#disp} > max_len )); then
+    local -a parts=(${(s:/:)disp})
+    local leading_slash=0
+    [[ "$disp" == /* ]] && leading_slash=1
+    local n=${#parts}
+    if (( n > 2 )); then
+      local -a shortened=()
+      local i=1 p=""
+      local repo_base="${g_wt_root:t}"
+      for (( i = 1; i <= n; i++ )); do
+        p="${parts[i]}"
+        if (( i == 1 )) && [[ "$p" == "~" ]]; then
+          shortened+=("~")
+        elif (( i >= n - 1 )) || [[ -n "$repo_base" && "$p" == "$repo_base" ]]; then
+          shortened+=("$p")
+        else
+          # Keep leading dot + 1 char for dotfiles like .config -> .c
+          if [[ "$p" == .* && ${#p} -gt 2 ]]; then
+            shortened+=("${p[1,2]}")
+          else
+            shortened+=("${p[1]}")
+          fi
+        fi
+      done
+      disp="${(j:/:)shortened}"
+      (( leading_slash )) && disp="/${disp}"
+    fi
+
+    # Final safety trim if still over max_len.
+    if (( ${#disp} > max_len && max_len > 6 )); then
+      local ellip="${ic[ellip]}"
+      local keep=$(( max_len - ${#ellip} ))
+      disp="${ellip}${disp[-$keep,-1]}"
+    fi
+  fi
+
+  local REPLY=""
+  # Highlight the repository root basename when inside a git repo.
+  if (( g_in_repo )) && [[ -n "$g_wt_root" ]]; then
+    local root_name="${g_wt_root:t}"
+    if [[ -n "$root_name" && "$disp" == *"$root_name"* ]]; then
+      local pre="${disp%%"$root_name"*}"
+      local post="${disp#*"$root_name"}"
+      local esc_pre="" esc_root="" esc_post=""
+      _zw_sl_escape "$pre" "$psubst"; esc_pre="$REPLY"
+      _zw_sl_escape "$root_name" "$psubst"; esc_root="$REPLY"
+      _zw_sl_escape "$post" "$psubst"; esc_post="$REPLY"
+
+      local fmt_pre="" fmt_root="" fmt_post=""
+      [[ -n "$esc_pre" ]] && { _zw_sl_fg dir "$esc_pre" 0; fmt_pre="$REPLY"; }
+      _zw_sl_fg dir_root "$esc_root" 1; fmt_root="$REPLY"
+      [[ -n "$esc_post" ]] && { _zw_sl_fg dir "$esc_post" 0; fmt_post="$REPLY"; }
+      dir_plain="$disp"
+      dir_fmt="${fmt_pre}${fmt_root}${fmt_post}"
+    else
+      _zw_sl_escape "$disp" "$psubst"
+      dir_plain="$disp"
+      _zw_sl_fg dir_root "$REPLY" 1
+      dir_fmt="$REPLY"
+    fi
+  else
+    _zw_sl_escape "$disp" "$psubst"
+    dir_plain="$disp"
+    _zw_sl_fg dir "$REPLY" 1
+    dir_fmt="$REPLY"
+  fi
+
+  # Read-only directory indicator.
+  if [[ ! -w "$PWD" ]]; then
+    local ro_txt=" ${ic[ro]}"
+    local esc_ro=""
+    _zw_sl_escape "$ro_txt" "$psubst"; esc_ro="$REPLY"
+    _zw_sl_fg dir_ro "$esc_ro" 0
+    dir_plain+="$ro_txt"
+    dir_fmt+="$REPLY"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Pill helper
+# ---------------------------------------------------------------------------
+
+_zw_sl_pill() {
+  # Args: <bg_key> <fmt_content> <plain_content> -> sets caller-scoped `p_fmt` and `p_plain`
+  local bg_key="$1"
+  local content_fmt="$2"
+  local content_plain="$3"
+
+  if [[ "$color_mode" == "none" ]]; then
+    p_plain="[${content_plain}]"
+    p_fmt="[${content_fmt}]"
+    return 0
+  fi
+
+  local bg="${pal[$bg_key]:-${pal[pill_bg]}}"
+  local cap_l="${ic[pill_l]}"
+  local cap_r="${ic[pill_r]}"
+  # `%b` emits sgr0 (\e[0m) on many terminals, which clears background color;
+  # re-apply %K{bg} immediately after %b so pill backgrounds stay unbroken.
+  local bg_esc="%K{${bg}}"
+  local safe_fmt="${content_fmt//\%b/%b${bg_esc}}"
+
+  if [[ -n "$cap_l" && -n "$cap_r" ]]; then
+    # Nerd rounded pill caps: cap uses fg=bg_color; inner uses bg=bg_color.
+    p_fmt="%F{${bg}}${cap_l}%f%K{${bg}} ${safe_fmt} %k%F{${bg}}${cap_r}%f"
+    # Rounded caps add 1 col each on left/right (total +4 incl spaces).
+    p_plain="  ${content_plain}  "
+  else
+    p_fmt="%K{${bg}} ${safe_fmt} %k"
+    p_plain=" ${content_plain} "
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Main statusline builder
+# ---------------------------------------------------------------------------
+
+_zw_sl_build_prompt() {
+  # Args: [override_style] [override_theme] [override_icons] [override_cols]
+  #       [override_exit] [override_dur] [psubst:0|1] [demo_mode:0|1]
+  # Populates caller-scoped: out_prompt out_rprompt out_transient_prompt
+  local style="${1:-$_zw_sl_style}"
+  local theme="${2:-$_zw_sl_theme}"
+  local icons="${3:-$_zw_sl_icons}"
+  local cols="${4:-${COLUMNS:-80}}"
+  local exit_code="${5:-$_zw_sl_last_exit}"
+  local dur_raw="${6:-$_zw_sl_last_duration}"
+  local psubst="${7:-0}"
+  local demo_mode="${8:-0}"
+
+  (( cols < 20 )) && cols=80
+
+  local REPLY=""
+  _zw_sl_color_mode
+  local color_mode="$REPLY"
+
+  local -A pal=()
+  _zw_sl_load_palette "$theme" "$color_mode"
+
+  local -A ic=()
+  _zw_sl_load_icons "$icons"
+
+  # Parse active segments into lookup table.
+  local -A seg_on=()
+  local s=""
+  for s in ${(s:,:)_zw_sl_segments}; do
+    [[ -n "$s" ]] && seg_on[$s]=1
+  done
+
+  # Collect git & worktree context (or inject rich demo state for preview outside a repo).
+  local g_in_repo=0 g_is_bare=0 g_in_git_dir=0 g_is_linked_wt=0
+  local g_wt_root="" g_git_dir="" g_common_dir="" g_wt_count=0
+  local g_branch="" g_oid="" g_detached=0 g_unborn=0 g_upstream="" g_gone=0
+  local g_ahead=0 g_behind=0 g_staged=0 g_modified=0 g_untracked=0 g_conflicts=0
+  local g_stash=0 g_op=""
+
+  if (( demo_mode )); then
+    g_in_repo=1
+    g_is_linked_wt=1
+    g_wt_root="$PWD"
+    g_wt_count=3
+    g_branch="feat/statusline"
+    g_ahead=2
+    g_behind=0
+    g_staged=2
+    g_modified=1
+    g_untracked=0
+    g_stash=0
+    [[ -z "$dur_raw" ]] && dur_raw="2.4"
+  elif (( ${+seg_on[git]} || ${+seg_on[worktree]} || ${+seg_on[dir]} || ${+seg_on[lang]} )); then
+    _zw_sl_find_git_repo
+    if (( g_in_repo && ${+seg_on[git]} )); then
+      _zw_sl_collect_git
+    fi
+  fi
+
+  # -------------------------------------------------------------------------
+  # Assemble LEFT segments (arrays of parallel plain + formatted strings)
+  # -------------------------------------------------------------------------
+  local -a left_fmt=()
+  local -a left_plain=()
+  local -a left_bg=()
+
+  # 1. Identity (SSH / root / container)
+  if (( ${+seg_on[identity]} && ! demo_mode )); then
+    local id_txt="" id_col="ssh" id_bold=1
+    local host_short="${HOST%%.*}"
+    if [[ -n "${SSH_CONNECTION:-}" || -n "${SSH_TTY:-}" || -n "${SSH_CLIENT:-}" ]]; then
+      id_txt="${ic[ssh]} ${USER}@${host_short}"
+      if _zw_sl_is_prod_name "$host_short"; then
+        id_col="prod"
+      fi
+    elif (( EUID == 0 )); then
+      id_txt="root@${host_short}"
+      id_col="prod"
+    elif [[ -f "/.dockerenv" || -n "${container:-}" || -n "${CODESPACES:-}" ]]; then
+      id_txt="ctr:${host_short}"
+      id_col="warn"
+      id_bold=0
+    fi
+    if [[ -n "$id_txt" ]]; then
+      _zw_sl_escape "$id_txt" "$psubst"
+      _zw_sl_fg "$id_col" "$REPLY" "$id_bold"
+      left_fmt+=("$REPLY")
+      left_plain+=("$id_txt")
+      if [[ "$id_col" == "prod" ]]; then
+        left_bg+=("pill_bg_prod")
+      else
+        left_bg+=("pill_bg_alt")
+      fi
+    fi
+  fi
+
+  # 2. Directory (responsive max length based on terminal width)
+  if (( ${+seg_on[dir]} )); then
+    local max_dir=$(( cols / 2 ))
+    (( max_dir < 18 )) && max_dir=18
+    (( max_dir > 56 )) && max_dir=56
+    local dir_plain="" dir_fmt=""
+    _zw_sl_format_dir "$max_dir" "$psubst"
+    left_fmt+=("$dir_fmt")
+    left_plain+=("$dir_plain")
+    left_bg+=("pill_bg")
+  fi
+
+  # 3. Git segment
+  if (( ${+seg_on[git]} && g_in_repo )); then
+    local git_f="" git_p=""
+    if (( g_is_bare )); then
+      local bare_txt=""
+      if [[ "$icons" == "ascii" ]]; then
+        bare_txt="bare"
+      else
+        bare_txt="${ic[bare]} bare"
+      fi
+      if (( ${+seg_on[worktree]} && g_wt_count > 0 )); then
+        bare_txt+=" ${ic[sep]} ${g_wt_count} wt"
+      fi
+      _zw_sl_escape "$bare_txt" "$psubst"
+      _zw_sl_fg bare "$REPLY" 1
+      git_f="$REPLY"
+      git_p="$bare_txt"
+    elif (( g_in_git_dir )); then
+      local gd_txt=".git"
+      _zw_sl_fg muted "$gd_txt" 1
+      git_f="$REPLY"
+      git_p="$gd_txt"
+    else
+      local is_dirty=0
+      (( g_staged > 0 || g_modified > 0 || g_untracked > 0 || g_conflicts > 0 )) && is_dirty=1
+
+      local br_col="git_clean"
+      (( is_dirty )) && br_col="git_dirty"
+      [[ -n "$g_op" || g_conflicts -gt 0 ]] && br_col="git_op"
+
+      local br_label=""
+      if (( g_detached )); then
+        br_label="${ic[detached]}${g_oid:-detached}"
+      else
+        if [[ "$icons" == "ascii" ]]; then
+          br_label="${ic[branch]}${g_branch:-HEAD}"
+        else
+          br_label="${ic[branch]} ${g_branch:-HEAD}"
+        fi
+      fi
+      if [[ "$style" == "minimal" ]]; then
+        # Ultra-clean minimal style omits branch icon
+        if (( g_detached )); then
+          br_label="@${g_oid:-detached}"
+        else
+          br_label="${g_branch:-HEAD}"
+        fi
+      fi
+
+      local esc_br=""
+      _zw_sl_escape "$br_label" "$psubst"; esc_br="$REPLY"
+      _zw_sl_fg "$br_col" "$esc_br" 1
+      git_f="$REPLY"
+      git_p="$br_label"
+
+      if [[ -n "$g_op" ]]; then
+        local op_txt=" [${g_op}]"
+        _zw_sl_escape "$op_txt" "$psubst"
+        _zw_sl_fg git_op "$REPLY" 1
+        git_f+="$REPLY"
+        git_p+="$op_txt"
+      fi
+
+      if [[ "$style" == "minimal" ]]; then
+        # Compact indicators for minimal style
+        if (( is_dirty )); then
+          _zw_sl_fg git_dirty "*" 1
+          git_f+="$REPLY"
+          git_p+="*"
+        fi
+        if (( g_conflicts > 0 )); then
+          _zw_sl_fg git_conflict "!" 1
+          git_f+="$REPLY"
+          git_p+="!"
+        fi
+        if (( g_gone )); then
+          _zw_sl_fg git_gone " ${ic[gone]}" 0
+          git_f+="$REPLY"
+          git_p+=" ${ic[gone]}"
+        else
+          (( g_ahead > 0 )) && { _zw_sl_fg git_ahead " ${ic[ahead]}${g_ahead}" 0; git_f+="$REPLY"; git_p+=" ${ic[ahead]}${g_ahead}"; }
+          (( g_behind > 0 )) && { _zw_sl_fg git_behind " ${ic[behind]}${g_behind}" 0; git_f+="$REPLY"; git_p+=" ${ic[behind]}${g_behind}"; }
+        fi
+      else
+        # Rich detailed indicators for sleek, pill, compact
+        local -a ind_f=() ind_p=()
+        if (( g_conflicts > 0 )); then
+          _zw_sl_fg git_conflict "${ic[conflict]}${g_conflicts}" 1
+          ind_f+=("$REPLY"); ind_p+=("${ic[conflict]}${g_conflicts}")
+        fi
+        if (( g_staged > 0 )); then
+          _zw_sl_fg git_staged "+${g_staged}" 0
+          ind_f+=("$REPLY"); ind_p+=("+${g_staged}")
+        fi
+        if (( g_modified > 0 )); then
+          _zw_sl_fg git_mod "!${g_modified}" 0
+          ind_f+=("$REPLY"); ind_p+=("!${g_modified}")
+        fi
+        if (( g_untracked > 0 )); then
+          _zw_sl_fg git_untracked "?${g_untracked}" 0
+          ind_f+=("$REPLY"); ind_p+=("?${g_untracked}")
+        fi
+        if (( g_stash > 0 )); then
+          _zw_sl_fg git_stash "${ic[stash]}${g_stash}" 0
+          ind_f+=("$REPLY"); ind_p+=("${ic[stash]}${g_stash}")
+        fi
+        if (( g_gone )); then
+          _zw_sl_fg git_gone "${ic[gone]}" 1
+          ind_f+=("$REPLY"); ind_p+=("${ic[gone]}")
+        else
+          if (( g_ahead > 0 )); then
+            _zw_sl_fg git_ahead "${ic[ahead]}${g_ahead}" 0
+            ind_f+=("$REPLY"); ind_p+=("${ic[ahead]}${g_ahead}")
+          fi
+          if (( g_behind > 0 )); then
+            _zw_sl_fg git_behind "${ic[behind]}${g_behind}" 0
+            ind_f+=("$REPLY"); ind_p+=("${ic[behind]}${g_behind}")
+          fi
+        fi
+
+        if (( ${#ind_f} > 0 )); then
+          git_f+=" ${(j: :)ind_f}"
+          git_p+=" ${(j: :)ind_p}"
+        elif (( ! is_dirty && ! g_unborn && ! g_gone && g_ahead == 0 && g_behind == 0 )) && [[ -z "$g_op" ]]; then
+          _zw_sl_fg git_clean " ${ic[clean]}" 0
+          git_f+="$REPLY"
+          git_p+=" ${ic[clean]}"
+        fi
+      fi
+    fi
+
+    if [[ -n "$git_p" ]]; then
+      left_fmt+=("$git_f")
+      left_plain+=("$git_p")
+      left_bg+=("pill_bg_alt")
+    fi
+  fi
+
+  # 4. Worktree badge (linked worktree or multi-worktree repo; bare already includes it)
+  if (( ${+seg_on[worktree]} && g_in_repo && ! g_is_bare && ! g_in_git_dir )); then
+    if (( g_is_linked_wt || g_wt_count > 1 )); then
+      local wt_txt=""
+      if [[ "$icons" == "ascii" ]]; then
+        if (( g_wt_count > 1 )); then
+          wt_txt="wt:${g_wt_count}"
+        else
+          wt_txt="wt"
+        fi
+      elif [[ "$icons" == "nerd" ]]; then
+        if (( g_wt_count > 1 )); then
+          wt_txt="${ic[wt]} ${g_wt_count}"
+        else
+          wt_txt="${ic[wt]} wt"
+        fi
+      else
+        if (( g_wt_count > 1 )); then
+          wt_txt="${ic[wt]} wt${ic[sep]}${g_wt_count}"
+        else
+          wt_txt="${ic[wt]} wt"
+        fi
+      fi
+      _zw_sl_escape "$wt_txt" "$psubst"
+      _zw_sl_fg wt "$REPLY" 0
+      left_fmt+=("$REPLY")
+      left_plain+=("$wt_txt")
+      left_bg+=("pill_bg")
+    fi
+  fi
+
+  # -------------------------------------------------------------------------
+  # Assemble RIGHT segments (ordered by priority: alerts first, clock last)
+  # -------------------------------------------------------------------------
+  local -a right_fmt=()
+  local -a right_plain=()
+  local -a right_bg=()
+
+  # 5. Exit status (only on non-zero)
+  if (( ${+seg_on[status]} && exit_code != 0 )); then
+    _zw_sl_format_exit "$exit_code"
+    local ex_txt="${ic[err]} ${REPLY}"
+    _zw_sl_escape "$ex_txt" "$psubst"
+    _zw_sl_fg err "$REPLY" 1
+    right_fmt+=("$REPLY")
+    right_plain+=("$ex_txt")
+    right_bg+=("pill_bg_err")
+  fi
+
+  # 6. Command execution duration (when >= threshold, or forced via demo/render override)
+  if (( ${+seg_on[duration]} )) && [[ -n "$dur_raw" ]]; then
+    local show_dur=0
+    if (( demo_mode || ${force_dur:-0} )); then
+      show_dur=1
+    elif (( dur_raw >= _zw_sl_threshold )); then
+      show_dur=1
+    fi
+    if (( show_dur )); then
+      _zw_sl_format_duration "$dur_raw"
+      local dur_txt="${ic[dur]:+${ic[dur]} }${REPLY}"
+      _zw_sl_escape "$dur_txt" "$psubst"
+      _zw_sl_fg dur "$REPLY" 0
+      right_fmt+=("$REPLY")
+      right_plain+=("$dur_txt")
+      right_bg+=("pill_bg")
+    fi
+  fi
+
+  # 7. Background jobs
+  if (( ${+seg_on[jobs]} )); then
+    local job_count=${#jobstates}
+    if (( job_count > 0 )); then
+      local j_txt=""
+      if [[ "$icons" == "ascii" ]]; then
+        j_txt="${ic[jobs]}${job_count}"
+      else
+        j_txt="${ic[jobs]} ${job_count}"
+      fi
+      _zw_sl_escape "$j_txt" "$psubst"
+      _zw_sl_fg jobs "$REPLY" 0
+      right_fmt+=("$REPLY")
+      right_plain+=("$j_txt")
+      right_bg+=("pill_bg_alt")
+    fi
+  fi
+
+  # 8. Python virtualenv / conda
+  if (( ${+seg_on[venv]} )); then
+    local venv_name=""
+    if [[ -n "${VIRTUAL_ENV:-}" ]]; then
+      venv_name="${VIRTUAL_ENV:t}"
+      # Use parent directory name for generic .venv / venv folders.
+      if [[ "$venv_name" == (.venv|venv|.env|env) && "${VIRTUAL_ENV:h}" != "/" ]]; then
+        venv_name="${VIRTUAL_ENV:h:t}"
+      fi
+    elif [[ -n "${CONDA_DEFAULT_ENV:-}" && "$CONDA_DEFAULT_ENV" != "base" ]]; then
+      venv_name="$CONDA_DEFAULT_ENV"
+    fi
+    if [[ -n "$venv_name" ]]; then
+      local v_txt=""
+      if [[ "$icons" == "nerd" ]]; then
+        v_txt="${ic[venv]} ${venv_name}"
+      else
+        v_txt="${ic[venv]}${venv_name}"
+      fi
+      _zw_sl_escape "$v_txt" "$psubst"
+      _zw_sl_fg venv "$REPLY" 0
+      right_fmt+=("$REPLY")
+      right_plain+=("$v_txt")
+      right_bg+=("pill_bg_alt")
+    fi
+  fi
+
+  # 9. AWS profile
+  if (( ${+seg_on[aws]} )); then
+    local aws_name="${AWS_VAULT:-${AWS_PROFILE:-${AWS_DEFAULT_PROFILE:-}}}"
+    if (( demo_mode )) && [[ -z "$aws_name" ]]; then
+      aws_name="dev"
+    fi
+    if [[ -n "$aws_name" ]]; then
+      local a_txt=""
+      if [[ "$icons" == "nerd" ]]; then
+        a_txt="${ic[aws]} ${aws_name}"
+      else
+        a_txt="${ic[aws]}${aws_name}"
+      fi
+      local a_col="cloud" a_bold=0 a_bg="pill_bg_alt"
+      if _zw_sl_is_prod_name "$aws_name"; then
+        a_col="prod"; a_bold=1; a_bg="pill_bg_prod"
+      fi
+      _zw_sl_escape "$a_txt" "$psubst"
+      _zw_sl_fg "$a_col" "$REPLY" "$a_bold"
+      right_fmt+=("$REPLY")
+      right_plain+=("$a_txt")
+      right_bg+=("$a_bg")
+    fi
+  fi
+
+  # 10. Kubernetes context / namespace
+  if (( ${+seg_on[k8s]} )); then
+    local k8s_ctx="" k8s_ns=""
+    _zw_sl_collect_k8s
+    if [[ -n "$k8s_ctx" ]]; then
+      local k_label="$k8s_ctx"
+      if [[ -n "$k8s_ns" && "$k8s_ns" != "default" ]]; then
+        k_label+="/${k8s_ns}"
+      fi
+      local k_txt=""
+      if [[ "$icons" == "nerd" ]]; then
+        k_txt="${ic[k8s]} ${k_label}"
+      else
+        k_txt="${ic[k8s]}${k_label}"
+      fi
+      local k_col="cloud" k_bold=0 k_bg="pill_bg_alt"
+      if _zw_sl_is_prod_name "$k8s_ctx" || _zw_sl_is_prod_name "$k8s_ns"; then
+        k_col="prod"; k_bold=1; k_bg="pill_bg_prod"
+      fi
+      _zw_sl_escape "$k_txt" "$psubst"
+      _zw_sl_fg "$k_col" "$REPLY" "$k_bold"
+      right_fmt+=("$REPLY")
+      right_plain+=("$k_txt")
+      right_bg+=("$k_bg")
+    fi
+  fi
+
+  # 11. GCP project
+  if (( ${+seg_on[gcp]} )); then
+    local gcp_proj="${CLOUDSDK_CORE_PROJECT:-${GOOGLE_CLOUD_PROJECT:-}}"
+    if [[ -n "$gcp_proj" ]]; then
+      local c_txt=""
+      if [[ "$icons" == "nerd" ]]; then
+        c_txt="${ic[gcp]} ${gcp_proj}"
+      else
+        c_txt="${ic[gcp]}${gcp_proj}"
+      fi
+      local c_col="cloud" c_bold=0 c_bg="pill_bg_alt"
+      if _zw_sl_is_prod_name "$gcp_proj"; then
+        c_col="prod"; c_bold=1; c_bg="pill_bg_prod"
+      fi
+      _zw_sl_escape "$c_txt" "$psubst"
+      _zw_sl_fg "$c_col" "$REPLY" "$c_bold"
+      right_fmt+=("$REPLY")
+      right_plain+=("$c_txt")
+      right_bg+=("$c_bg")
+    fi
+  fi
+
+  # 12. Contextual language / toolchain versions (skipped in minimal for purity)
+  if (( ${+seg_on[lang]} )) && [[ "$style" != "minimal" ]]; then
+    local -a lang_items=()
+    _zw_sl_collect_langs
+    local li=""
+    for li in "${lang_items[@]}"; do
+      local l_col="lang" l_bold=0 l_bg="pill_bg_alt"
+      if [[ "$li" == "${ic[tf]}"* ]] && _zw_sl_is_prod_name "${li#${ic[tf]}}"; then
+        l_col="prod"; l_bold=1; l_bg="pill_bg_prod"
+      fi
+      _zw_sl_escape "$li" "$psubst"
+      _zw_sl_fg "$l_col" "$REPLY" "$l_bold"
+      right_fmt+=("$REPLY")
+      right_plain+=("$li")
+      right_bg+=("$l_bg")
+    done
+  fi
+
+  # 13. Clock (omitted in minimal style to keep it distraction-free)
+  if (( ${+seg_on[time]} )) && [[ "$_zw_sl_time" != "off" && "$style" != "minimal" ]]; then
+    local time_str=""
+    zmodload zsh/datetime 2>/dev/null
+    case "$_zw_sl_time" in
+      12h)     strftime -s time_str '%I:%M%p' "$EPOCHSECONDS" 2>/dev/null || time_str="" ;;
+      seconds) strftime -s time_str '%H:%M:%S' "$EPOCHSECONDS" 2>/dev/null || time_str="" ;;
+      *)       strftime -s time_str '%H:%M' "$EPOCHSECONDS" 2>/dev/null || time_str="" ;;
+    esac
+    if [[ -n "$time_str" ]]; then
+      local t_txt="${ic[time]:+${ic[time]} }${time_str}"
+      _zw_sl_escape "$t_txt" "$psubst"
+      _zw_sl_fg time "$REPLY" 0
+      right_fmt+=("$REPLY")
+      right_plain+=("$t_txt")
+      right_bg+=("pill_bg")
+    fi
+  fi
+
+  # -------------------------------------------------------------------------
+  # Prompt input symbol (line 2 or compact tail)
+  # -------------------------------------------------------------------------
+  local sym_char="${ic[prompt]}"
+  local sym_col="ok"
+  (( EUID == 0 )) && { sym_char="${ic[root]}"; sym_col="prod"; }
+  (( exit_code != 0 )) && sym_col="err"
+  _zw_sl_fg "$sym_col" "$sym_char" 1
+  local sym_fmt="$REPLY"
+
+  out_transient_prompt="${sym_fmt} "
+  out_prompt=""
+  out_rprompt=""
+
+  # -------------------------------------------------------------------------
+  # Layout rendering
+  # -------------------------------------------------------------------------
+  local i=1
+  local sep_plain=" ${ic[sep]} "
+  _zw_sl_fg muted "${ic[sep]}" 0
+  local sep_fmt=" ${REPLY} "
+
+  case "$style" in
+    compact)
+      local l_joined="" r_joined=""
+      _zw_sl_join "  " "${left_fmt[@]}"; l_joined="$REPLY"
+      local l_len=$(( ${#sym_char} + 2 ))
+      for (( i = 1; i <= ${#left_plain}; i++ )); do
+        (( l_len += ${#left_plain[i]} ))
+        (( i > 1 )) && (( l_len += 2 ))
+      done
+
+      local -a rf_fit=("${right_fmt[@]}")
+      local -a rp_fit=("${right_plain[@]}")
+      local r_len=0
+      while (( ${#rp_fit} > 0 )); do
+        r_len=0
+        for (( i = 1; i <= ${#rp_fit}; i++ )); do
+          (( r_len += ${#rp_fit[i]} ))
+          (( i > 1 )) && (( r_len += ${#sep_plain} ))
+        done
+        if (( cols - l_len - r_len >= 12 )); then
+          break
+        fi
+        rf_fit[-1]=()
+        rp_fit[-1]=()
+      done
+
+      if (( ${#rf_fit} > 0 )); then
+        _zw_sl_join "$sep_fmt" "${rf_fit[@]}"; r_joined="$REPLY"
+        out_rprompt="$r_joined"
+      fi
+      out_prompt="${l_joined} ${sym_fmt} "
+      out_compact_gap=$(( cols - 1 - l_len - r_len ))
+      (( out_compact_gap < 2 )) && out_compact_gap=2
+      ;;
+
+    minimal)
+      local l_joined="" r_joined=""
+      _zw_sl_join "  " "${left_fmt[@]}"; l_joined="$REPLY"
+      local l_len=0
+      for (( i = 1; i <= ${#left_plain}; i++ )); do
+        (( l_len += ${#left_plain[i]} ))
+        (( i > 1 )) && (( l_len += 2 ))
+      done
+      local r_len=0
+      if (( ${#right_fmt} > 0 )); then
+        _zw_sl_join "$sep_fmt" "${right_fmt[@]}"; r_joined="$REPLY"
+        for (( i = 1; i <= ${#right_plain}; i++ )); do
+          (( r_len += ${#right_plain[i]} ))
+          (( i > 1 )) && (( r_len += ${#sep_plain} ))
+        done
+      fi
+      local target=$(( cols - 1 ))
+      local gap=$(( target - l_len - r_len ))
+      if [[ -n "$r_joined" && $gap -ge 2 ]]; then
+        _zw_sl_repeat "$gap" " "
+        out_prompt="${l_joined}${REPLY}${r_joined}"$'\n'"${sym_fmt} "
+      elif [[ -n "$r_joined" ]]; then
+        out_prompt="${l_joined}  ${r_joined}"$'\n'"${sym_fmt} "
+      else
+        out_prompt="${l_joined}"$'\n'"${sym_fmt} "
+      fi
+      ;;
+
+    pill)
+      local -a lp_fmt=() lp_plain=()
+      local p_fmt="" p_plain=""
+      for (( i = 1; i <= ${#left_fmt}; i++ )); do
+        _zw_sl_pill "${left_bg[i]}" "${left_fmt[i]}" "${left_plain[i]}"
+        lp_fmt+=("$p_fmt")
+        lp_plain+=("$p_plain")
+      done
+      local -a rp_fmt=() rp_plain=()
+      for (( i = 1; i <= ${#right_fmt}; i++ )); do
+        _zw_sl_pill "${right_bg[i]}" "${right_fmt[i]}" "${right_plain[i]}"
+        rp_fmt+=("$p_fmt")
+        rp_plain+=("$p_plain")
+      done
+
+      local l_joined=""
+      _zw_sl_join " " "${lp_fmt[@]}"; l_joined="$REPLY"
+      local l_len=0
+      for (( i = 1; i <= ${#lp_plain}; i++ )); do
+        (( l_len += ${#lp_plain[i]} ))
+        (( i > 1 )) && (( l_len += 1 ))
+      done
+
+      # Drop lowest-priority right pills cleanly if narrow terminal cannot fit them.
+      local target=$(( cols - 1 ))
+      while (( ${#rp_plain} > 0 )); do
+        local r_len=0
+        for (( i = 1; i <= ${#rp_plain}; i++ )); do
+          (( r_len += ${#rp_plain[i]} ))
+          (( i > 1 )) && (( r_len += 1 ))
+        done
+        if (( l_len + 2 + r_len <= target )); then
+          break
+        fi
+        rp_fmt[-1]=()
+        rp_plain[-1]=()
+      done
+
+      local r_joined=""
+      if (( ${#rp_fmt} > 0 )); then
+        _zw_sl_join " " "${rp_fmt[@]}"; r_joined="$REPLY"
+      fi
+      local r_len=0
+      for (( i = 1; i <= ${#rp_plain}; i++ )); do
+        (( r_len += ${#rp_plain[i]} ))
+        (( i > 1 )) && (( r_len += 1 ))
+      done
+
+      local top_line="$l_joined"
+      if [[ -n "$r_joined" ]]; then
+        local gap=$(( target - l_len - r_len ))
+        (( gap < 1 )) && gap=1
+        _zw_sl_repeat "$gap" " "
+        top_line="${l_joined}${REPLY}${r_joined}"
+      fi
+      out_prompt="${top_line}"$'\n'"${sym_fmt} "
+      ;;
+
+    *) # sleek (default — two-line framed statusline bar with dynamic hairline fill)
+      _zw_sl_fg rule "${ic[top_left]}" 0
+      local tl_fmt="$REPLY"
+      _zw_sl_fg rule "${ic[bot_left]}" 0
+      local bl_fmt="$REPLY"
+
+      local l_body_fmt=""
+      _zw_sl_join "  " "${left_fmt[@]}"; l_body_fmt="$REPLY"
+      local l_len=$(( ${#ic[top_left]} + 1 ))
+      for (( i = 1; i <= ${#left_plain}; i++ )); do
+        (( l_len += ${#left_plain[i]} ))
+        (( i > 1 )) && (( l_len += 2 ))
+      done
+
+      # Drop lowest-priority right segments (clock, then langs, etc.) only if terminal is too narrow.
+      local target=$(( cols - 1 ))
+      local -a rf_fit=("${right_fmt[@]}")
+      local -a rp_fit=("${right_plain[@]}")
+      while (( ${#rp_fit} > 0 )); do
+        local r_len=0
+        for (( i = 1; i <= ${#rp_fit}; i++ )); do
+          (( r_len += ${#rp_fit[i]} ))
+          (( i > 1 )) && (( r_len += ${#sep_plain} ))
+        done
+        if (( l_len + 3 + r_len <= target )); then
+          break
+        fi
+        rf_fit[-1]=()
+        rp_fit[-1]=()
+      done
+
+      local r_body_fmt="" r_len=0
+      if (( ${#rf_fit} > 0 )); then
+        _zw_sl_join "$sep_fmt" "${rf_fit[@]}"; r_body_fmt="$REPLY"
+        for (( i = 1; i <= ${#rp_fit}; i++ )); do
+          (( r_len += ${#rp_fit[i]} ))
+          (( i > 1 )) && (( r_len += ${#sep_plain} ))
+        done
+      fi
+
+      local top_line=""
+      if [[ -n "$r_body_fmt" ]]; then
+        local fill_len=$(( target - l_len - r_len - 2 ))
+        if (( fill_len >= 1 )); then
+          _zw_sl_repeat "$fill_len" "${ic[rule]}"
+          _zw_sl_fg rule "$REPLY" 0
+          top_line="${tl_fmt} ${l_body_fmt} ${REPLY} ${r_body_fmt}"
+        else
+          top_line="${tl_fmt} ${l_body_fmt}  ${r_body_fmt}"
+        fi
+      else
+        local fill_len=$(( target - l_len - 1 ))
+        if (( fill_len >= 2 )); then
+          _zw_sl_repeat "$fill_len" "${ic[rule]}"
+          _zw_sl_fg rule "$REPLY" 0
+          top_line="${tl_fmt} ${l_body_fmt} ${REPLY}"
+        else
+          top_line="${tl_fmt} ${l_body_fmt}"
+        fi
+      fi
+
+      local bot_line="${bl_fmt}${sym_fmt} "
+      out_prompt="${top_line}"$'\n'"${bot_line}"
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Hook management & lifecycle actions
+# ---------------------------------------------------------------------------
+
+_zw_sl_attach_transient() {
+  (( _zw_sl_transient_hooked )) && return 0
+  [[ -o interactive && -o zle ]] || return 0
+  (( $+builtins[zle] )) || return 0
+
+  # Save any pre-existing zle-line-finish widget so we chain instead of clobbering.
+  local cur_widget=""
+  cur_widget="$(zle -lL zle-line-finish 2>/dev/null || true)"
+  if [[ "$cur_widget" == "zle -N zle-line-finish "* ]]; then
+    local prev_fn="${cur_widget#zle -N zle-line-finish }"
+    if [[ "$prev_fn" != "_zw_sl_zle_line_finish" ]]; then
+      _zw_sl_prev_line_finish="$prev_fn"
+    fi
+  else
+    _zw_sl_prev_line_finish=""
+  fi
+
+  _zw_sl_zle_line_finish() {
+    emulate -L zsh
+    if [[ -n "${_zw_sl_prev_line_finish:-}" ]] && (( $+functions[$_zw_sl_prev_line_finish] )); then
+      "$_zw_sl_prev_line_finish" "$@"
+    fi
+    if (( ${_zw_sl_active:-0} && ${_zw_sl_transient:-0} )) && [[ "${PROMPT:-}" == "${_zw_sl_owned_prompt:-}" ]]; then
+      PROMPT="${_zw_sl_transient_prompt:-❯ }"
+      RPROMPT=""
+      _zw_sl_owned_prompt="$PROMPT"
+      _zw_sl_owned_rprompt=""
+      zle reset-prompt 2>/dev/null || true
+    fi
+  }
+  zle -N zle-line-finish _zw_sl_zle_line_finish
+  _zw_sl_transient_hooked=1
+}
+
+_zw_sl_detach_transient() {
+  (( ! _zw_sl_transient_hooked )) && return 0
+  if (( $+builtins[zle] )); then
+    if [[ -n "${_zw_sl_prev_line_finish:-}" ]]; then
+      zle -N zle-line-finish "$_zw_sl_prev_line_finish" 2>/dev/null || true
+    else
+      zle -D zle-line-finish 2>/dev/null || true
+    fi
+  fi
+  (( $+functions[_zw_sl_zle_line_finish] )) && unfunction _zw_sl_zle_line_finish
+  _zw_sl_prev_line_finish=""
+  _zw_sl_transient_hooked=0
+}
+
+_zw_sl_do_enable() {
+  _zw_sl_init_defaults
+  zmodload zsh/datetime 2>/dev/null || true
+  autoload -Uz add-zsh-hook
+
+  if (( ! _zw_sl_active )); then
+    _zw_sl_saved_prompt="${PROMPT:-${PS1:-}}"
+    _zw_sl_saved_rprompt="${RPROMPT:-${RPS1:-}}"
+  fi
+
+  # Define lightweight global hook shims (idempotent).
+  _zw_sl_preexec() {
+    emulate -L zsh
+    zmodload zsh/datetime 2>/dev/null || true
+    _zw_sl_cmd_running=1
+    _zw_sl_cmd_start="${EPOCHREALTIME:-}"
+  }
+
+  _zw_sl_precmd() {
+    local _zw_code=$?
+    local _zw_psubst=0
+    [[ -o prompt_subst ]] && _zw_psubst=1
+    emulate -L zsh
+    (( ${_zw_sl_active:-0} )) || return 0
+
+    # If the user or another script replaced PROMPT after we set it, step aside cleanly.
+    if [[ -n "${_zw_sl_owned_prompt:-}" && "${PROMPT:-}" != "$_zw_sl_owned_prompt" ]]; then
+      _zw_sl_active=0
+      if [[ "${RPROMPT:-}" == "${_zw_sl_owned_rprompt:-}" ]]; then
+        RPROMPT="$_zw_sl_saved_rprompt"
+      fi
+      _zw_sl_owned_prompt=""
+      _zw_sl_owned_rprompt=""
+      return 0
+    fi
+
+    _zw-statusline precmd "$_zw_code" "$_zw_psubst"
+  }
+
+  add-zsh-hook preexec _zw_sl_preexec
+  add-zsh-hook precmd _zw_sl_precmd
+
+  _zw_sl_active=1
+  _zw_sl_cmd_running=0
+  _zw_sl_cmd_start=""
+  _zw_sl_last_duration=""
+  _zw_sl_last_exit=0
+
+  if (( _zw_sl_transient )); then
+    _zw_sl_attach_transient
+  else
+    _zw_sl_detach_transient
+  fi
+
+  # Render immediately so the very next prompt (and ownership check) is initialized.
+  local psubst="${1:-0}"
+  local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
+  _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" 0 "" "$psubst" 0
+  PROMPT="$out_prompt"
+  RPROMPT="$out_rprompt"
+  typeset -g _zw_sl_owned_prompt="$PROMPT"
+  typeset -g _zw_sl_owned_rprompt="$RPROMPT"
+  typeset -g _zw_sl_transient_prompt="$out_transient_prompt"
+}
+
+_zw_sl_do_disable() {
+  _zw_sl_init_defaults
+  autoload -Uz add-zsh-hook
+  add-zsh-hook -d preexec _zw_sl_preexec 2>/dev/null || true
+  add-zsh-hook -d precmd _zw_sl_precmd 2>/dev/null || true
+  _zw_sl_detach_transient
+
+  if (( _zw_sl_active )); then
+    if [[ -z "${_zw_sl_owned_prompt:-}" || "${PROMPT:-}" == "$_zw_sl_owned_prompt" ]]; then
+      PROMPT="$_zw_sl_saved_prompt"
+    fi
+    if [[ "${RPROMPT:-}" == "${_zw_sl_owned_rprompt:-}" ]]; then
+      RPROMPT="$_zw_sl_saved_rprompt"
+    fi
+  fi
+
+  _zw_sl_active=0
+  _zw_sl_owned_prompt=""
+  _zw_sl_owned_rprompt=""
+}
+
+fi # end once-only helper definitions
+
+# ---------------------------------------------------------------------------
+# Action dispatch
+# ---------------------------------------------------------------------------
+
+case "$action" in
+  auto-init)
+    # Called from init.zsh only in interactive shells.
+    # Arg 1: caller prompt_subst flag (0|1).
+    local psubst="${1:-0}"
+    local mode="${ZSH_WORK_STATUSLINE:-auto}"
+    case "${(L)mode}" in
+      0|off|false|no|disabled)
+        if (( ${_zw_sl_active:-0} )); then
+          _zw_sl_do_disable
+        fi
+        return 0
+        ;;
+      1|on|true|yes|force|enabled)
+        _zw_sl_do_enable "$psubst"
+        return 0
+        ;;
+      *)
+        if (( ${_zw_sl_active:-0} )); then
+          _zw_sl_load_config_file
+          _zw-statusline refresh "$psubst"
+        elif _zw_sl_is_stock_prompt; then
+          _zw_sl_do_enable "$psubst"
+        fi
+        return 0
+        ;;
+    esac
+    ;;
+
+  enable)
+    local psubst="${1:-0}"
+    _zw_sl_do_enable "$psubst"
+    return 0
+    ;;
+
+  disable)
+    _zw_sl_do_disable
+    return 0
+    ;;
+
+  precmd)
+    _zw_sl_init_defaults
+    local code="${1:-0}"
+    local psubst="${2:-0}"
+    zmodload zsh/datetime 2>/dev/null || true
+
+    if (( _zw_sl_cmd_running )); then
+      _zw_sl_last_exit="$code"
+      if [[ -n "$_zw_sl_cmd_start" && -n "${EPOCHREALTIME:-}" ]]; then
+        local elapsed=$(( EPOCHREALTIME - _zw_sl_cmd_start ))
+        (( elapsed < 0 )) && elapsed=0
+        _zw_sl_last_duration="$elapsed"
+      else
+        _zw_sl_last_duration=""
+      fi
+    else
+      # Empty Enter: clear previous failure and duration for a clean prompt.
+      _zw_sl_last_exit=0
+      _zw_sl_last_duration=""
+    fi
+    _zw_sl_cmd_running=0
+    _zw_sl_cmd_start=""
+
+    local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
+    _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0
+    PROMPT="$out_prompt"
+    RPROMPT="$out_rprompt"
+    _zw_sl_owned_prompt="$PROMPT"
+    _zw_sl_owned_rprompt="$RPROMPT"
+    _zw_sl_transient_prompt="$out_transient_prompt"
+    return 0
+    ;;
+
+  refresh)
+    _zw_sl_init_defaults
+    local psubst="${1:-0}"
+    if (( _zw_sl_active )); then
+      if (( _zw_sl_transient )); then
+        _zw_sl_attach_transient
+      else
+        _zw_sl_detach_transient
+      fi
+      local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
+      _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0
+      PROMPT="$out_prompt"
+      RPROMPT="$out_rprompt"
+      _zw_sl_owned_prompt="$PROMPT"
+      _zw_sl_owned_rprompt="$RPROMPT"
+      _zw_sl_transient_prompt="$out_transient_prompt"
+    fi
+    return 0
+    ;;
+
+  render)
+    # Args: <style> <theme> <icons> <cols> <exit_code> <dur> <raw:0|1> <demo:0|1>
+    _zw_sl_init_defaults
+    local style="${1:-$_zw_sl_style}"
+    local theme="${2:-$_zw_sl_theme}"
+    local icons="${3:-$_zw_sl_icons}"
+    local cols="${4:-${COLUMNS:-80}}"
+    local exit_code="${5:-0}"
+    local dur="${6:-}"
+    local raw_mode="${7:-0}"
+    local demo_mode="${8:-0}"
+
+    local force_dur=0
+    [[ -n "$dur" ]] && force_dur=1
+    local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
+    _zw_sl_build_prompt "$style" "$theme" "$icons" "$cols" "$exit_code" "$dur" 0 "$demo_mode"
+
+    if (( raw_mode )); then
+      print -r -- "$out_prompt"
+      [[ -n "$out_rprompt" ]] && print -r -- "RPROMPT=${out_rprompt}"
+    else
+      if [[ -n "$out_rprompt" ]]; then
+        local REPLY=""
+        _zw_sl_repeat "$out_compact_gap" " "
+        print -Pr -- "${out_prompt}${REPLY}${out_rprompt}"
+      else
+        print -Pr -- "${out_prompt}"
+      fi
+    fi
+    return 0
+    ;;
+
+  preview)
+    _zw_sl_init_defaults
+    local cols="${1:-${COLUMNS:-80}}"
+    local icons="${2:-$_zw_sl_icons}"
+    local theme="${3:-$_zw_sl_theme}"
+    local demo_mode="${4:-0}"
+
+    # If not inside a git repo, automatically enable demo preview so git/worktree segments show.
+    if (( ! demo_mode )); then
+      local g_in_repo=0 g_is_bare=0 g_in_git_dir=0 g_is_linked_wt=0
+      local g_wt_root="" g_git_dir="" g_common_dir="" g_wt_count=0
+      _zw_sl_find_git_repo
+      (( ! g_in_repo )) && demo_mode=1
+    fi
+
+    local st="" th=""
+    local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
+    local force_dur=1
+    local REPLY=""
+    _zw_sl_color_mode
+    local cmode="$REPLY"
+
+    if [[ "$cmode" == "none" ]]; then
+      print -r -- "Styles (theme: ${theme}, icons: ${icons})"
+    else
+      print -Pr -- "%BStyles%b (theme: ${theme}, icons: ${icons})"
+    fi
+    print -r -- ""
+    for st in sleek pill compact minimal; do
+      if [[ "$cmode" == "none" ]]; then
+        print -r -- "-- style: ${st} --"
+      else
+        print -Pr -- "%F{8}-- style: ${st} --%f"
+      fi
+      _zw_sl_build_prompt "$st" "$theme" "$icons" "$cols" 0 "2.4" 0 "$demo_mode"
+      if [[ -n "$out_rprompt" ]]; then
+        _zw_sl_repeat "$out_compact_gap" " "
+        print -Pr -- "${out_prompt}${REPLY}${out_rprompt}"
+      else
+        print -Pr -- "${out_prompt}"
+      fi
+      print -r -- ""
+    done
+
+    if [[ "$cmode" == "none" ]]; then
+      print -r -- "Themes (style: ${_zw_sl_style}, icons: ${icons})"
+    else
+      print -Pr -- "%BThemes%b (style: ${_zw_sl_style}, icons: ${icons})"
+    fi
+    print -r -- ""
+    for th in nord tokyo gruvbox mono; do
+      if [[ "$cmode" == "none" ]]; then
+        print -r -- "-- theme: ${th} --"
+      else
+        print -Pr -- "%F{8}-- theme: ${th} --%f"
+      fi
+      _zw_sl_build_prompt "$_zw_sl_style" "$th" "$icons" "$cols" 1 "4.2" 0 "$demo_mode"
+      if [[ -n "$out_rprompt" ]]; then
+        _zw_sl_repeat "$out_compact_gap" " "
+        print -Pr -- "${out_prompt}${REPLY}${out_rprompt}"
+      else
+        print -Pr -- "${out_prompt}"
+      fi
+      print -r -- ""
+    done
+    return 0
+    ;;
+
+  set-option)
+    # Args: <key> <value>
+    _zw_sl_init_defaults
+    local key="$1" val="$2"
+    case "$key" in
+      style)
+        if ! _zw_sl_is_valid_style "$val"; then
+          print -u2 -- "work-statusline: invalid style '$val' (expected: sleek, pill, compact, minimal)"
+          return 2
+        fi
+        _zw_sl_style="$val"
+        ;;
+      theme)
+        if ! _zw_sl_is_valid_theme "$val"; then
+          print -u2 -- "work-statusline: invalid theme '$val' (expected: nord, tokyo, gruvbox, mono)"
+          return 2
+        fi
+        _zw_sl_theme="$val"
+        ;;
+      icons)
+        if ! _zw_sl_is_valid_icons "$val"; then
+          print -u2 -- "work-statusline: invalid icon set '$val' (expected: unicode, nerd, ascii)"
+          return 2
+        fi
+        _zw_sl_icons="$val"
+        ;;
+      time)
+        if ! _zw_sl_is_valid_time "$val"; then
+          print -u2 -- "work-statusline: invalid time format '$val' (expected: 24h, 12h, seconds, off)"
+          return 2
+        fi
+        _zw_sl_time="$val"
+        ;;
+      threshold)
+        if [[ "$val" != <->(|.<->) ]]; then
+          print -u2 -- "work-statusline: invalid duration threshold '$val' (expected non-negative number of seconds)"
+          return 2
+        fi
+        _zw_sl_threshold="$val"
+        ;;
+      segments)
+        local REPLY=""
+        _zw_sl_apply_segments_spec "$_zw_sl_segments" "$val" || return $?
+        _zw_sl_segments="$REPLY"
+        ;;
+      transient)
+        case "$val" in
+          1|on|true|yes)  _zw_sl_transient="1" ;;
+          0|off|false|no) _zw_sl_transient="0" ;;
+          *)
+            print -u2 -- "work-statusline: invalid transient value '$val' (expected: 0 or 1)"
+            return 2
+            ;;
+        esac
+        ;;
+      *)
+        print -u2 -- "work-statusline: unknown option '$key'"
+        return 2
+        ;;
+    esac
+    return 0
+    ;;
+
+  reset)
+    _zw_sl_init_defaults
+    local save_flag="${1:-0}"
+    local REPLY=""
+    _zw_sl_default_segments
+    _zw_sl_style="sleek"
+    _zw_sl_theme="nord"
+    _zw_sl_icons="unicode"
+    _zw_sl_segments="$REPLY"
+    _zw_sl_time="24h"
+    _zw_sl_threshold="2"
+    _zw_sl_transient="0"
+    if (( save_flag )); then
+      _zw_sl_config_file
+      [[ -e "$REPLY" ]] && command rm -f "$REPLY"
+    fi
+    return 0
+    ;;
+
+  save-config)
+    _zw_sl_init_defaults
+    _zw_sl_save_config_file
+    return $?
+    ;;
+
+  config-path)
+    local REPLY=""
+    _zw_sl_config_file
+    print -r -- "$REPLY"
+    return 0
+    ;;
+
+  status)
+    _zw_sl_init_defaults
+    local REPLY=""
+    _zw_sl_config_file
+    local cfg="$REPLY"
+    _zw_sl_color_mode
+    local cmode="$REPLY"
+
+    local state_str="inactive"
+    (( _zw_sl_active )) && state_str="active"
+    local trans_str="off"
+    (( _zw_sl_transient )) && trans_str="on"
+    local cfg_state="(not saved)"
+    [[ -r "$cfg" ]] && cfg_state="(saved)"
+
+    print -r -- "Status:     ${state_str}"
+    print -r -- "Style:      ${_zw_sl_style}"
+    print -r -- "Theme:      ${_zw_sl_theme} (color mode: ${cmode})"
+    print -r -- "Icons:      ${_zw_sl_icons}"
+    print -r -- "Time:       ${_zw_sl_time}"
+    print -r -- "Threshold:  ${_zw_sl_threshold}s"
+    print -r -- "Transient:  ${trans_str}"
+    print -r -- "Segments:   ${_zw_sl_segments}"
+    print -r -- "Config:     ${cfg} ${cfg_state}"
+    return 0
+    ;;
+
+  *)
+    print -u2 -- "_zw-statusline: unknown action: $action"
+    return 2
+    ;;
+esac

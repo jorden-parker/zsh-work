@@ -1,6 +1,6 @@
 # zsh-work
 
-Work-focused zsh functions loaded cleanly alongside your existing `~/.zshrc` without overriding anything else in it. Every function ships with zsh shell completions (options, `-h`/`--help`, dynamic arguments, and `--` git passthrough).
+Work-focused zsh functions and a fast, worktree-aware terminal statusline loaded cleanly alongside your existing `~/.zshrc` without overriding anything else in it. Every function ships with zsh shell completions (options, `-h`/`--help`, dynamic arguments, and `--` git passthrough).
 
 ## Install
 
@@ -19,6 +19,7 @@ source "${ZDOTDIR:-$HOME}/.zshrc"
 - `./install` appends a small managed block (`# >>> zsh-work >>>` ... `# <<< zsh-work <<<`) to the end of `${ZDOTDIR:-$HOME}/.zshrc`, leaving every other line, permission, and symlink intact.
 - `init.zsh` runs inside an anonymous function with `emulate -L zsh`, so it leaks no variables or shell options.
 - `functions/` is **appended** to `fpath` (never replacing or prepending to it), and any function name that already exists as an alias or function in your shell is skipped.
+- The terminal statusline only activates in interactive shells when no custom prompt (or prompt framework like Starship, Powerlevel10k, Oh My Posh, or Pure) is already configured, and automatically backs off if a later line in your config sets `PROMPT`/`PS1`.
 - Re-running `./install` is idempotent. If you move the repository, running `./install` again updates only the managed block in place.
 
 ### Status and uninstall
@@ -42,6 +43,63 @@ Guidelines for new functions:
 - Support `-h` / `--help` and provide a matching `functions/_<name>` completion file (`#compdef <name>`).
 
 ## Functions
+
+### `work-statusline`
+
+A fast, zero-dependency, pure-zsh terminal statusline designed for engineering workflows and `wt-*` worktrees:
+
+```text
+╭─ ~/src/widget-feat-login  ⎇ feat/login +2 !1 ↑2  ◇ wt·3 ────── 2.4s · aws:dev · 11:52
+╰─❯
+```
+
+Key features:
+
+- **Fast & non-blocking**: zero forks outside git repos (~1 ms), single `git --no-optional-locks status --porcelain=v2 --branch` inside repos, mtime-cached pure-zsh kubeconfig parsing, and cached toolchain version detection (skipping slow shims).
+- **Worktree-aware**: shows linked worktree badges & active worktree counts (`◇ wt·3`), bare repository status (`◇ bare · 2 wt`), staged/modified/untracked/conflict counts, stash count, ahead/behind, gone upstream, and in-progress git operations (`REBASE`, `MERGE`, `CHERRY-PICK`, `REVERT`, `BISECT`).
+- **Work context & prod safety**: surfaces SSH `user@host`, root/container badges, exit code + signal name (`✗ 130 INT`), command duration (`>= 2s`), background jobs, Python venv/conda, AWS profile, Kubernetes context/namespace, GCP project, and Node/Go/Rust/Terraform toolchains — highlighting `prod`/`prd`/`production`/`live` environments in bold red.
+- **Responsive & portable**: auto-fits to `$COLUMNS` (dropping low-priority right segments and shortening paths in narrow split panes), supports TrueColor, 256-color, 16-color, and `NO_COLOR`, and works cleanly without Nerd Fonts (`unicode` default, plus `nerd` and `ascii`).
+
+```zsh
+work-statusline [command] [options]
+```
+
+Commands:
+
+- `on [options]` — enable the statusline in the current shell (applies any options given)
+- `off` — disable the statusline and restore the previous `PROMPT`/`RPROMPT`
+- `status` — show active state, style, theme, segments, and config path (default)
+- `set [options]` — update settings live (add `--save` to persist to `${XDG_CONFIG_HOME:-~/.config}/zsh-work/statusline.conf`)
+- `preview [options]` — render live previews of all styles and themes in your terminal
+- `render [options]` — print a single rendered statusline snapshot
+- `reset [--save]` — reset settings to defaults (with `--save`, remove saved config file)
+- `config` — display the saved config file path and contents
+
+Options:
+
+- `--style <name>` — `sleek` (default), `pill`, `compact`, `minimal`
+- `--theme <name>` — `nord` (default), `tokyo`, `gruvbox`, `mono`
+- `--icons <mode>` — `unicode` (default), `nerd`, `ascii`
+- `--segments <list>` — comma-separated list or `+/-` tweaks (`identity`, `dir`, `git`, `worktree`, `status`, `duration`, `jobs`, `venv`, `aws`, `k8s`, `gcp`, `lang`, `time`, plus groups `cloud`, `all`)
+- `--time <fmt>` — `24h` (default), `12h`, `seconds`, `off`
+- `--threshold <sec>` — minimum command duration in seconds to display (default: `2`)
+- `--transient` / `--no-transient` — collapse previous prompts to a single `❯` on Enter
+- `--save` — persist settings across future shells
+
+Environment variables (optional overrides in `~/.zshrc`):
+
+- `ZSH_WORK_STATUSLINE` — `auto` (default: activate only on stock prompts), `1`/`on` (always activate), or `0`/`off` (disable auto-activation)
+- `ZSH_WORK_STATUSLINE_STYLE`, `ZSH_WORK_STATUSLINE_THEME`, `ZSH_WORK_STATUSLINE_ICONS`, `ZSH_WORK_STATUSLINE_SEGMENTS`, `ZSH_WORK_STATUSLINE_TIME`, `ZSH_WORK_STATUSLINE_THRESHOLD`, `ZSH_WORK_STATUSLINE_TRANSIENT`
+
+Examples:
+
+```zsh
+work-statusline preview
+work-statusline set --style pill --theme tokyo --save
+work-statusline set --icons nerd --transient --save
+work-statusline set --segments -time,-k8s --save
+work-statusline off
+```
 
 ### `gh-bare-clone`
 
@@ -222,4 +280,4 @@ Options:
 ./test
 ```
 
-Runs installer, loader, non-override, offline end-to-end `gh-bare-clone` and `wt-*` workflow tests, and real zsh Tab-completion tests for every function in throwaway temporary directories.
+Runs installer, loader, non-override, offline end-to-end `gh-bare-clone`, `wt-*`, and `work-statusline` tests (including live `zpty` prompt and real zsh Tab-completion tests for every function) in throwaway temporary directories.

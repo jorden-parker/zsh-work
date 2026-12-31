@@ -1,0 +1,95 @@
+#compdef work-statusline
+
+_work_statusline_commands() {
+  local -a commands=(
+    'on:Enable the statusline in the current shell'
+    'off:Disable the statusline and restore the previous prompt'
+    'status:Show current statusline state and active settings'
+    'set:Update live statusline settings'
+    'preview:Preview all styles and themes in the terminal'
+    'render:Print a single rendered statusline snapshot'
+    'reset:Reset statusline settings to defaults'
+    'config:Show saved configuration path and contents'
+  )
+  _describe -t commands 'statusline command' commands
+}
+
+_work_statusline_styles() {
+  local -a styles=(
+    'sleek:Two-line framed statusline bar with dynamic hairline fill'
+    'pill:Modern tinted pill badges with clean input line'
+    'compact:Single-line prompt with right-side telemetry'
+    'minimal:Pure-inspired distraction-free two-line prompt'
+  )
+  _describe -t styles 'layout style' styles
+}
+
+_work_statusline_themes() {
+  local -a themes=(
+    'nord:Arctic slate and ice-blue palette'
+    'tokyo:Vibrant Tokyo Night electric blue and violet palette'
+    'gruvbox:Warm retro aqua, gold, and terracotta palette'
+    'mono:High-contrast monochrome with semantic alert accents'
+  )
+  _describe -t themes 'color theme' themes
+}
+
+_work_statusline_icons() {
+  local -a icon_sets=(
+    'unicode:Universal width-1 Unicode symbols (no Nerd Font required)'
+    'nerd:Nerd Font icons and rounded pill caps'
+    'ascii:Plain ASCII symbols for minimal or legacy terminals'
+  )
+  _describe -t icons 'icon set' icon_sets
+}
+
+_work_statusline_time() {
+  local -a time_formats=(
+    '24h:24-hour clock (HH:MM)'
+    '12h:12-hour clock (HH:MMAM)'
+    'seconds:24-hour clock with seconds (HH:MM:SS)'
+    'off:Hide clock segment'
+  )
+  _describe -t time-formats 'clock format' time_formats
+}
+
+_work_statusline_segments() {
+  local -a segs=(
+    'identity:SSH host, root, or container indicator'
+    'dir:Smart truncated working directory'
+    'git:Git branch, dirty counts, ahead/behind, stash, operation'
+    'worktree:Linked worktree badge and worktree count'
+    'status:Non-zero exit code and signal name'
+    'duration:Command execution duration above threshold'
+    'jobs:Background/suspended job count'
+    'venv:Python virtualenv or conda environment'
+    'aws:AWS profile/vault (red on prod)'
+    'k8s:Kubernetes context and namespace (red on prod)'
+    'gcp:GCP project (red on prod)'
+    'lang:Contextual Node/Go/Rust/Terraform versions'
+    'time:Current clock time'
+    'cloud:Group alias for aws,k8s,gcp'
+    'all:All available segments'
+  )
+  compset -P '*,'
+  compset -P '[+-]'
+  _describe -t segments 'statusline segment' segs
+}
+
+_arguments -S \
+  '(- *)'{-h,--help}'[Show help message]' \
+  '--style=[Layout style]:style:_work_statusline_styles' \
+  '--theme=[Color theme]:theme:_work_statusline_themes' \
+  '--icons=[Icon set]:icon set:_work_statusline_icons' \
+  '--segments=[Comma-separated segments or +/- tweaks]:segments:_work_statusline_segments' \
+  '--time=[Clock format]:time format:_work_statusline_time' \
+  '--threshold=[Minimum command duration in seconds]:seconds:' \
+  '(--no-transient)--transient[Collapse previous prompts on Enter]' \
+  '(--transient)--no-transient[Keep full statusline on previous prompts]' \
+  '--save[Persist settings to config file]' \
+  '--columns=[Terminal width override for render/preview]:columns:' \
+  '--exit=[Simulated exit code for render]:exit code:' \
+  '--duration=[Simulated command duration for render]:seconds:' \
+  '--demo[Use sample git/worktree data for render/preview]' \
+  '--raw[Print raw prompt escape string in render]' \
+  '1:command:_work_statusline_commands'

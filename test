@@ -231,6 +231,11 @@ test_loader_non_override_and_hygiene() {
     echo \$count
   ")
   assert_eq "$fpath_count" "1" "re-sourcing init.zsh does not duplicate fpath entry"
+
+  # Sourcing init.zsh from bash or sh fails cleanly with a clear zsh-required message (no parse error)
+  bash_err=$(bash -c "source '$repo_dir/init.zsh'" 2>&1 || true)
+  assert_contains "$bash_err" "must be sourced from zsh" "init.zsh gives clear error when sourced from bash"
+  assert_not_contains "$bash_err" "syntax error" "init.zsh does not throw a raw syntax error when sourced from bash"
 }
 
 test_every_function_has_help_syntax_and_completion() {
@@ -911,6 +916,13 @@ EOF
       run_case "wt_prune_opts" "wt-prune -"
       run_case "wt_sync_opts"  "wt-sync -"
       run_case "wt_sync_rem"   "wt-sync --repo widget.git --remote "
+      run_case "sl_cmds"       "work-statusline "
+      run_case "sl_opts"       "work-statusline -"
+      run_case "sl_help_excl"  "work-statusline --help -"
+      run_case "sl_styles"     "work-statusline set --style "
+      run_case "sl_themes"     "work-statusline set --theme "
+      run_case "sl_icons"      "work-statusline set --icons "
+      run_case "sl_segs"       "work-statusline set --segments -time,+"
 
       zpty -d comp
     '
@@ -987,6 +999,407 @@ EOF
   assert_contains "$wt_sync_opts" "--all" "completion: wt-sync offers --all"
   assert_contains "$wt_sync_opts" "--ff" "completion: wt-sync offers --ff"
   assert_contains "$(get_case "wt_sync_rem")" "origin" "completion: wt-sync --remote completes git remotes"
+
+  sl_cmds=$(get_case "sl_cmds")
+  assert_contains "$sl_cmds" "on" "completion: work-statusline completes 'on' command"
+  assert_contains "$sl_cmds" "off" "completion: work-statusline completes 'off' command"
+  assert_contains "$sl_cmds" "preview" "completion: work-statusline completes 'preview' command"
+  assert_contains "$sl_cmds" "set" "completion: work-statusline completes 'set' command"
+  assert_contains "$sl_cmds" "render" "completion: work-statusline completes 'render' command"
+  sl_opts=$(get_case "sl_opts")
+  assert_contains "$sl_opts" "--style" "completion: work-statusline offers --style"
+  assert_contains "$sl_opts" "--theme" "completion: work-statusline offers --theme"
+  assert_contains "$sl_opts" "--icons" "completion: work-statusline offers --icons"
+  assert_contains "$sl_opts" "--segments" "completion: work-statusline offers --segments"
+  assert_contains "$sl_opts" "--save" "completion: work-statusline offers --save"
+  assert_eq "$(get_case "sl_help_excl")" "" "completion: work-statusline --help excludes other options"
+  sl_styles=$(get_case "sl_styles")
+  assert_contains "$sl_styles" "sleek" "completion: work-statusline --style completes sleek"
+  assert_contains "$sl_styles" "pill" "completion: work-statusline --style completes pill"
+  assert_contains "$sl_styles" "compact" "completion: work-statusline --style completes compact"
+  assert_contains "$sl_styles" "minimal" "completion: work-statusline --style completes minimal"
+  sl_themes=$(get_case "sl_themes")
+  assert_contains "$sl_themes" "nord" "completion: work-statusline --theme completes nord"
+  assert_contains "$sl_themes" "tokyo" "completion: work-statusline --theme completes tokyo"
+  assert_contains "$sl_themes" "gruvbox" "completion: work-statusline --theme completes gruvbox"
+  assert_contains "$sl_themes" "mono" "completion: work-statusline --theme completes mono"
+  sl_icons=$(get_case "sl_icons")
+  assert_contains "$sl_icons" "unicode" "completion: work-statusline --icons completes unicode"
+  assert_contains "$sl_icons" "nerd" "completion: work-statusline --icons completes nerd"
+  assert_contains "$sl_icons" "ascii" "completion: work-statusline --icons completes ascii"
+  sl_segs=$(get_case "sl_segs")
+  assert_contains "$sl_segs" "worktree" "completion: work-statusline --segments completes after comma and +"
+  assert_contains "$sl_segs" "k8s" "completion: work-statusline --segments completes k8s"
+}
+
+# ---------------------------------------------------------------------------
+# 6. Work statusline tests (git, worktree, cloud, themes, persistence, live zpty)
+# ---------------------------------------------------------------------------
+
+test_work_statusline() {
+  sl_tmp="$tmp_root/statusline"
+  sl_xdg="$sl_tmp/xdg"
+  sl_home="$sl_tmp/home"
+  mkdir -p "$sl_xdg" "$sl_home"
+
+  # 6a. Non-interactive shells do not activate statusline hooks
+  non_int_out=$(XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" zsh -fc "
+    source '$repo_dir/init.zsh'
+    work-statusline status
+  ")
+  assert_contains "$non_int_out" "Status:     inactive" "statusline stays inactive in non-interactive shells"
+
+  # 6b. Interactive auto-activation respects stock vs custom prompts and ZSH_WORK_STATUSLINE
+  auto_stock=$(
+    XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" ZDOTDIR="$sl_tmp/zdot_stock" zsh -fc "
+      mkdir -p '$sl_tmp/zdot_stock'
+      cat >'$sl_tmp/zdot_stock/.zshrc' <<'EOF'
+PS1='%n@%m %1~ %# '
+RPROMPT=''
+source '$repo_dir/init.zsh'
+EOF
+      zsh -i -c 'work-statusline status'
+    "
+  )
+  assert_contains "$auto_stock" "Status:     active" "statusline auto-activates on stock prompt in interactive shells"
+
+  auto_custom=$(
+    XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" ZDOTDIR="$sl_tmp/zdot_custom" zsh -fc "
+      mkdir -p '$sl_tmp/zdot_custom'
+      cat >'$sl_tmp/zdot_custom/.zshrc' <<'EOF'
+PS1='MY_CUSTOM> '
+source '$repo_dir/init.zsh'
+EOF
+      zsh -i -c 'print -r -- \"PS1=\$PS1\"; work-statusline status'
+    "
+  )
+  assert_contains "$auto_custom" "PS1=MY_CUSTOM> " "statusline does not override pre-existing custom prompt"
+  assert_contains "$auto_custom" "Status:     inactive" "statusline remains inactive when custom prompt already set"
+
+  auto_optout=$(
+    XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" ZDOTDIR="$sl_tmp/zdot_optout" zsh -fc "
+      mkdir -p '$sl_tmp/zdot_optout'
+      cat >'$sl_tmp/zdot_optout/.zshrc' <<'EOF'
+PS1='%n@%m %1~ %# '
+export ZSH_WORK_STATUSLINE=0
+source '$repo_dir/init.zsh'
+EOF
+      zsh -i -c 'work-statusline status'
+    "
+  )
+  assert_contains "$auto_optout" "Status:     inactive" "ZSH_WORK_STATUSLINE=0 disables auto-activation"
+
+  force_and_restore=$(
+    XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" ZDOTDIR="$sl_tmp/zdot_force" zsh -fc "
+      mkdir -p '$sl_tmp/zdot_force'
+      cat >'$sl_tmp/zdot_force/.zshrc' <<'EOF'
+PS1='ORIG_PS1> '
+RPROMPT='ORIG_RP'
+export ZSH_WORK_STATUSLINE=1
+source '$repo_dir/init.zsh'
+EOF
+      zsh -i -c '
+        print -r -- \"before=\${_zw_sl_active}\"
+        work-statusline off
+        print -r -- \"after=\${_zw_sl_active}\"
+        print -r -- \"restored_ps1=\$PROMPT\"
+        print -r -- \"restored_rp=\$RPROMPT\"
+      '
+    "
+  )
+  assert_contains "$force_and_restore" "before=1" "ZSH_WORK_STATUSLINE=1 forces activation over custom prompt"
+  assert_contains "$force_and_restore" "after=0" "work-statusline off deactivates statusline"
+  assert_contains "$force_and_restore" "restored_ps1=ORIG_PS1> " "work-statusline off restores previous PROMPT"
+  assert_contains "$force_and_restore" "restored_rp=ORIG_RP" "work-statusline off restores previous RPROMPT"
+
+  # 6c. Git, worktree, bare repo, dirty counts, stash, ahead/behind, gone, detached, merge states
+  sl_work="$sl_tmp/repos"
+  mkdir -p "$sl_work"
+  (
+    cd "$sl_work"
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$remotes_dir/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    zsh -fc "source '$repo_dir/init.zsh' && gh-bare-clone --https acme/widget" >/dev/null
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --repo widget.git --no-cd main" >/dev/null
+    zsh -fc "source '$repo_dir/init.zsh' && wt-add --repo widget.git --no-cd -b feat/sl-test" >/dev/null
+  )
+
+  # Bare repo render shows bare + worktree count
+  bare_out=$(
+    cd "$sl_work/widget.git"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline render --columns 90"
+  )
+  assert_contains "$bare_out" "bare" "statusline shows bare indicator in bare repo"
+  assert_contains "$bare_out" "2 wt" "statusline shows linked worktree count in bare repo"
+
+  # Clean linked worktree render shows branch, check mark, and wt·2 badge
+  clean_wt_out=$(
+    cd "$sl_work/widget-main"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline render --columns 90"
+  )
+  assert_contains "$clean_wt_out" "main" "statusline shows active git branch"
+  assert_contains "$clean_wt_out" "✓" "statusline shows clean indicator on clean repo"
+  assert_contains "$clean_wt_out" "wt·2" "statusline shows worktree count badge in linked worktree"
+
+  # Dirty linked worktree: staged, modified, untracked, stash, ahead, and merge op
+  (
+    cd "$sl_work/widget-feat-sl-test"
+    git config user.name "Test User"
+    git config user.email "test@example.com"
+    echo "stashme" >> README.md
+    git stash push -q -m "wip"
+    echo "commit1" > c1.txt
+    git add c1.txt
+    git commit -q -m "ahead commit"
+    git branch -u origin/main feat/sl-test >/dev/null 2>&1 || true
+    echo "staged" > staged.txt
+    git add staged.txt
+    echo "mod" >> README.md
+    echo "untracked" > newfile.txt
+  )
+  dirty_out=$(
+    cd "$sl_work/widget-feat-sl-test"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline render --columns 100"
+  )
+  assert_contains "$dirty_out" "feat/sl-test" "statusline shows feature branch name"
+  assert_contains "$dirty_out" "+1" "statusline shows staged file count"
+  assert_contains "$dirty_out" "!1" "statusline shows unstaged modified count"
+  assert_contains "$dirty_out" "?1" "statusline shows untracked file count"
+  assert_contains "$dirty_out" "≡1" "statusline shows stash count"
+  assert_contains "$dirty_out" "↑1" "statusline shows ahead commit count"
+
+  # Detached HEAD and MERGE indicator
+  (
+    cd "$sl_work/widget-main"
+    git checkout -q --detach
+    touch "$(git rev-parse --git-dir)/MERGE_HEAD"
+  )
+  detached_out=$(
+    cd "$sl_work/widget-main"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline render --columns 100"
+  )
+  assert_contains "$detached_out" "◈" "statusline shows detached HEAD glyph"
+  assert_contains "$detached_out" "[MERGE]" "statusline shows in-progress MERGE operation"
+  rm -f "$(git -C "$sl_work/widget-main" rev-parse --git-dir)/MERGE_HEAD"
+
+  # 6d. Cloud / runtime / identity / exit / duration segments & prod alert highlighting
+  fake_kube="$sl_tmp/kubeconfig"
+  cat >"$fake_kube" <<'EOF'
+apiVersion: v1
+kind: Config
+current-context: eks-prod-us-east
+contexts:
+- name: eks-dev
+  context:
+    cluster: dev
+    namespace: sandbox
+- name: eks-prod-us-east
+  context:
+    cluster: prod
+    namespace: payments
+EOF
+
+  ctx_out=$(
+    cd "$sl_tmp"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" \
+      SSH_CONNECTION="10.0.0.1 1234 10.0.0.2 22" \
+      AWS_PROFILE="prod-admin" \
+      KUBECONFIG="$fake_kube" \
+      CLOUDSDK_CORE_PROJECT="acme-gcp" \
+      VIRTUAL_ENV="$sl_tmp/ml-service/.venv" \
+      TF_WORKSPACE="staging" \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline render --columns 220 --exit 130 --duration 75"
+  )
+  assert_contains "$ctx_out" "@" "statusline shows user@host when SSH_CONNECTION is set"
+  assert_contains "$ctx_out" "✗ 130 INT" "statusline shows exit code and signal name"
+  assert_contains "$ctx_out" "1m 15s" "statusline formats multi-minute duration"
+  assert_contains "$ctx_out" "py:ml-service" "statusline resolves .venv parent directory name"
+  assert_contains "$ctx_out" "aws:prod-admin" "statusline shows AWS profile"
+  assert_contains "$ctx_out" "k8s:eks-prod-us-east/payments" "statusline parses kubeconfig context and namespace in pure zsh"
+  assert_contains "$ctx_out" "gcp:acme-gcp" "statusline shows GCP project"
+  assert_contains "$ctx_out" "tf:staging" "statusline shows Terraform workspace"
+
+  # Also test kubectl-style kubeconfig where context/namespace precedes name
+  fake_kube2="$sl_tmp/kubeconfig2"
+  cat >"$fake_kube2" <<'EOF'
+apiVersion: v1
+kind: Config
+contexts:
+- context:
+    cluster: prod
+    namespace: checkout
+    user: dev
+  name: gke-prod
+current-context: gke-prod
+EOF
+  kube2_out=$(
+    cd "$sl_tmp"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      KUBECONFIG="$fake_kube2" \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline render --columns 120"
+  )
+  assert_contains "$kube2_out" "k8s:gke-prod/checkout" "statusline parses kubectl-ordered kubeconfig (context before name)"
+
+  # NO_COLOR produces zero ANSI escape sequences even in preview
+  nocolor_preview=$(
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline preview --columns 88 --demo"
+  )
+  if printf '%s' "$nocolor_preview" | grep -q "$(printf '\033')"; then
+    fail "NO_COLOR=1 preview should not emit ANSI escape codes"
+  else
+    pass "NO_COLOR=1 preview emits zero ANSI escape codes"
+  fi
+
+  # Truecolor & 256-color pill/sleek produce valid escapes with no stray braces
+  pill_ansi=$(
+    TERM=xterm-256color XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline render --style pill --columns 88 --demo"
+  )
+  assert_not_contains "$pill_ansi" "} " "pill 256-color render contains no stray brace artifacts"
+  assert_contains "$pill_ansi" "feat/statusline" "pill 256-color render displays demo branch"
+
+  # Narrow terminal width never hangs and keeps top line within column budget
+  narrow_check=$(
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      zsh -fc "
+        source '$repo_dir/init.zsh'
+        for st in sleek pill minimal; do
+          line1=\$(work-statusline render --style \"\$st\" --columns 80 --demo | head -n 1)
+          print -r -- \"\${st}=\${#line1}\"
+        done
+      "
+  )
+  assert_contains "$narrow_check" "sleek=79" "sleek top bar aligns cleanly to columns-1 (79 at 80 cols)"
+  assert_contains "$narrow_check" "pill=79" "pill top bar aligns cleanly to columns-1 (79 at 80 cols)"
+  assert_contains "$narrow_check" "minimal=79" "minimal top bar aligns cleanly to columns-1 (79 at 80 cols)"
+
+  # Prompt injection safety: hostile directory name with % and $(...) never executes under prompt_subst
+  hostile_dir="$sl_tmp/dir%s_\$(touch $sl_tmp/pwned)"
+  mkdir -p "$hostile_dir"
+  (
+    cd "$hostile_dir"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" \
+      zsh -fc "
+        setopt prompt_subst
+        source '$repo_dir/init.zsh'
+        work-statusline on >/dev/null
+        print -Pr -- \"\$PROMPT\" >/dev/null
+      "
+  )
+  if [ -e "$sl_tmp/pwned" ]; then
+    fail "statusline allowed command substitution inside directory name under prompt_subst"
+  else
+    pass "statusline safely escapes directory names under prompt_subst"
+  fi
+
+  # 6e. Persistence (--save), env overrides, reset, and validation
+  XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" zsh -fc "
+    source '$repo_dir/init.zsh'
+    work-statusline set --style pill --theme tokyo --icons ascii --segments -time,-k8s --threshold 5 --time off --transient --save
+  " >/dev/null
+
+  saved_status=$(
+    XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" zsh -fc "
+      source '$repo_dir/init.zsh'
+      work-statusline status
+    "
+  )
+  assert_contains "$saved_status" "Style:      pill" "saved config persists style across new shells"
+  assert_contains "$saved_status" "Theme:      tokyo" "saved config persists theme across new shells"
+  assert_contains "$saved_status" "Icons:      ascii" "saved config persists icons across new shells"
+  assert_contains "$saved_status" "Time:       off" "saved config persists time format across new shells"
+  assert_contains "$saved_status" "Threshold:  5s" "saved config persists threshold across new shells"
+  assert_contains "$saved_status" "Transient:  on" "saved config persists transient setting across new shells"
+  assert_not_contains "$saved_status" "k8s" "saved config persists removed segments (-k8s)"
+
+  env_override_status=$(
+    XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" ZSH_WORK_STATUSLINE_THEME=gruvbox zsh -fc "
+      source '$repo_dir/init.zsh'
+      work-statusline status
+    "
+  )
+  assert_contains "$env_override_status" "Theme:      gruvbox" "environment variable overrides saved config theme"
+
+  XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" zsh -fc "
+    source '$repo_dir/init.zsh'
+    work-statusline reset --save
+  " >/dev/null
+  if [ -e "$sl_xdg/zsh-work/statusline.conf" ]; then
+    fail "work-statusline reset --save should remove saved config file"
+  else
+    pass "work-statusline reset --save removes saved config file"
+  fi
+
+  bad_style_rc=0
+  zsh -fc "source '$repo_dir/init.zsh' && work-statusline set --style bogus" >/dev/null 2>&1 || bad_style_rc=$?
+  assert_eq "$bad_style_rc" "2" "work-statusline rejects invalid --style with exit code 2"
+
+  bad_seg_rc=0
+  zsh -fc "source '$repo_dir/init.zsh' && work-statusline set --segments +notasegment" >/dev/null 2>&1 || bad_seg_rc=$?
+  assert_eq "$bad_seg_rc" "2" "work-statusline rejects invalid --segments with exit code 2"
+
+  # 6f. Live interactive zpty test: failing command shows error, empty Enter clears it
+  zpty_sl_out=$(
+    REPO_DIR="$repo_dir" TMP_SL="$sl_tmp/zpty-sl" WORK_WT="$sl_work/widget-main" zsh -fc '
+      zmodload zsh/zpty
+      mkdir -p "$TMP_SL/xdg" "$TMP_SL/zdot"
+      cat >"$TMP_SL/zdot/.zshrc" <<EOF
+PS1="%n@%m %1~ %# "
+RPROMPT=""
+export NO_COLOR=1
+export XDG_CONFIG_HOME="$TMP_SL/xdg"
+export ZSH_WORK_STATUSLINE_ICONS=ascii
+setopt no_beep
+source "$REPO_DIR/init.zsh"
+cd "$WORK_WT"
+EOF
+
+      export TERM=xterm-256color ZDOTDIR="$TMP_SL/zdot" COLUMNS=90
+      unset SSH_CONNECTION SSH_TTY SSH_CLIENT
+      zpty -b sl zsh -i
+
+      read_until() {
+        local pat="$1"
+        local buf="" chunk=""
+        local i
+        for (( i = 1; i <= 100; i++ )); do
+          while zpty -r sl chunk 2>/dev/null; do
+            buf+="$chunk"
+          done
+          [[ "$buf" == *"$pat"* ]] && break
+          sleep 0.02
+        done
+        REPLY="$buf"
+      }
+
+      read_until "\`->"
+      print -r -- "INIT_HAS_BAR=$([[ "$REPLY" == *",- "* ]] && echo 1 || echo 0)"
+
+      zpty -w sl "false"
+      read_until "\`->"
+      print -r -- "FAIL_HAS_EXIT1=$([[ "$REPLY" == *"x 1"* ]] && echo 1 || echo 0)"
+
+      zpty -w sl ""
+      read_until "\`->"
+      print -r -- "ENTER_CLEARS_EXIT=$([[ "$REPLY" != *"x 1"* ]] && echo 1 || echo 0)"
+
+      zpty -w sl "work-statusline off"
+      read_until "% "
+      print -r -- "OFF_RESTORED=$([[ "$REPLY" == *"% "* ]] && echo 1 || echo 0)"
+
+      zpty -d sl
+    '
+  )
+  assert_contains "$zpty_sl_out" "INIT_HAS_BAR=1" "zpty live shell renders statusline bar on startup"
+  assert_contains "$zpty_sl_out" "FAIL_HAS_EXIT1=1" "zpty live shell displays non-zero exit code after failing command"
+  assert_contains "$zpty_sl_out" "ENTER_CLEARS_EXIT=1" "zpty live shell clears error badge on empty Enter"
+  assert_contains "$zpty_sl_out" "OFF_RESTORED=1" "zpty live shell restores original prompt on work-statusline off"
 }
 
 test_install_preserves_existing_zshrc
@@ -998,6 +1411,7 @@ test_every_function_has_help_syntax_and_completion
 test_gh_bare_clone
 test_worktree_management
 test_zsh_completions_interactive
+test_work_statusline
 
 echo ""
 echo "Results: $passed passed, $failed failed"
