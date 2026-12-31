@@ -53,6 +53,17 @@ _work_statusline_time() {
   _describe -t time-formats 'clock format' time_formats
 }
 
+_work_statusline_refresh() {
+  local -a intervals=(
+    '2:Refresh every 2 seconds'
+    '5:Refresh every 5 seconds (default)'
+    '10:Refresh every 10 seconds'
+    '30:Refresh every 30 seconds'
+    'off:Disable live background refresh'
+  )
+  _describe -t refresh-intervals 'refresh interval' intervals
+}
+
 _work_statusline_segments() {
   local -a segs=(
     'identity:SSH host, root, or container indicator'
@@ -86,6 +97,8 @@ _arguments -S \
   '--threshold=[Minimum command duration in seconds]:seconds:' \
   '(--no-transient)--transient[Collapse previous prompts on Enter]' \
   '(--transient)--no-transient[Keep full statusline on previous prompts]' \
+  '(--no-refresh)--refresh=[Live background refresh interval in seconds or off]:interval:_work_statusline_refresh' \
+  '(--refresh)--no-refresh[Disable live background refresh while idle]' \
   '--save[Persist settings to config file]' \
   '--columns=[Terminal width override for render/preview]:columns:' \
   '--exit=[Simulated exit code for render]:exit code:' \

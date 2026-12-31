@@ -1149,6 +1149,7 @@ EOF
       run_case "sl_themes"     "work-statusline set --theme "
       run_case "sl_icons"      "work-statusline set --icons "
       run_case "sl_segs"       "work-statusline set --segments -time,+"
+      run_case "sl_refresh"    "work-statusline set --refresh "
 
       zpty -d comp
     '
@@ -1261,6 +1262,8 @@ EOF
   assert_contains "$sl_opts" "--theme" "completion: work-statusline offers --theme"
   assert_contains "$sl_opts" "--icons" "completion: work-statusline offers --icons"
   assert_contains "$sl_opts" "--segments" "completion: work-statusline offers --segments"
+  assert_contains "$sl_opts" "--refresh" "completion: work-statusline offers --refresh"
+  assert_contains "$sl_opts" "--no-refresh" "completion: work-statusline offers --no-refresh"
   assert_contains "$sl_opts" "--save" "completion: work-statusline offers --save"
   assert_eq "$(get_case "sl_help_excl")" "" "completion: work-statusline --help excludes other options"
   sl_styles=$(get_case "sl_styles")
@@ -1280,6 +1283,9 @@ EOF
   sl_segs=$(get_case "sl_segs")
   assert_contains "$sl_segs" "worktree" "completion: work-statusline --segments completes after comma and +"
   assert_contains "$sl_segs" "k8s" "completion: work-statusline --segments completes k8s"
+  sl_refresh=$(get_case "sl_refresh")
+  assert_contains "$sl_refresh" "5" "completion: work-statusline --refresh completes 5"
+  assert_contains "$sl_refresh" "off" "completion: work-statusline --refresh completes off"
 }
 
 # ---------------------------------------------------------------------------
@@ -1775,6 +1781,393 @@ PY
     assert_contains "$winch_out" "WINCH_25_W=24_U=2" "SIGWINCH live-reflows prompt to 24 cols when zooming to 25 cols"
     assert_contains "$winch_out" "WINCH_100_W=99_U=3" "SIGWINCH restores full 99-col prompt when zooming back out to 100 cols"
     assert_contains "$winch_out" "RESTORED_HAS_UWINCH=1" "work-statusline off restores pre-existing user TRAPWINCH"
+  fi
+
+  # 6h. Collector accuracy: gone upstream, stash clear, prunable worktree, multi-file & same-second k8s,
+  #     duplicate-name repo root highlight, TF_DATA_DIR, GCLOUD_PROJECT, and --refresh persistence/validation
+  gone_dir="$sl_tmp/gone-repo"
+  gone_remote="$sl_tmp/gone-remote.git"
+  git init --bare -q "$gone_remote"
+  git init -q -b main "$gone_dir"
+  (
+    cd "$gone_dir"
+    git config user.name "Test User"
+    git config user.email "test@example.com"
+    git remote add origin "$gone_remote"
+    echo "init" > a.txt
+    git add a.txt && git commit -q -m "init"
+    git push -q -u origin main
+    git checkout -q -b feat/deleted-upstream
+    echo "f" > f.txt && git add f.txt && git commit -q -m "feat"
+    git push -q -u origin feat/deleted-upstream
+    git push -q origin --delete feat/deleted-upstream
+  )
+  gone_out=$(
+    cd "$gone_dir"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline render --columns 100"
+  )
+  assert_contains "$gone_out" "gone" "statusline accurately detects gone upstream branch"
+  assert_not_contains "$gone_out" "✓" "statusline does not show clean check when upstream is gone"
+
+  # Stash clear drops stash count back to 0 cleanly
+  (
+    cd "$gone_dir"
+    echo "s1" >> a.txt && git stash push -q -m "s1"
+    echo "s2" >> a.txt && git stash push -q -m "s2"
+  )
+  stash2_out=$(
+    cd "$gone_dir"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline render --columns 100"
+  )
+  assert_contains "$stash2_out" "≡2" "statusline reports exact stash count (2) via --show-stash"
+  git -C "$gone_dir" stash clear
+  stash0_out=$(
+    cd "$gone_dir"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline render --columns 100"
+  )
+  assert_not_contains "$stash0_out" "≡" "statusline clears stash badge immediately after git stash clear"
+
+  # Deleted/prunable linked worktree is not counted in active worktree badge
+  (
+    cd "$gone_dir"
+    git worktree add -q -b feat/temp-wt "$sl_tmp/temp-wt" HEAD
+    rm -rf "$sl_tmp/temp-wt"
+  )
+  prunable_wt_out=$(
+    cd "$gone_dir"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline render --columns 100"
+  )
+  assert_not_contains "$prunable_wt_out" "wt·2" "statusline ignores deleted/prunable worktrees in active worktree count"
+
+  # Multi-file KUBECONFIG merge, inline YAML comments, and same-second kubeconfig update cache invalidation
+  kc_a="$sl_tmp/kc_a"
+  kc_b="$sl_tmp/kc_b"
+  cat >"$kc_a" <<'EOF'
+apiVersion: v1
+kind: Config
+current-context: prod-east # active cluster
+contexts: []
+EOF
+  cat >"$kc_b" <<'EOF'
+apiVersion: v1
+kind: Config
+contexts:
+- name: prod-east # cluster name
+  context:
+    cluster: prod
+    namespace: billing # team namespace
+EOF
+  k8s_same_sec=$(
+    cd "$sl_tmp"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      KUBECONFIG="$kc_a:$kc_b" \
+      zsh -fc "
+        source '$repo_dir/init.zsh'
+        out1=\$(work-statusline render --columns 140)
+        cat >'$kc_a' <<'EOK'
+apiVersion: v1
+kind: Config
+current-context: dev-west
+EOK
+        out2=\$(work-statusline render --columns 140)
+        print -r -- \"FIRST=\$out1\"
+        print -r -- \"SECOND=\$out2\"
+      "
+  )
+  assert_contains "$k8s_same_sec" "k8s:prod-east/billing" "statusline merges multi-file KUBECONFIG and strips YAML comments"
+  assert_contains "$k8s_same_sec" "k8s:dev-west" "statusline invalidates kubeconfig cache even on same-second update"
+
+  # TF_DATA_DIR and GCLOUD_PROJECT support
+  tf_custom_dir="$sl_tmp/tf-custom-data"
+  mkdir -p "$tf_custom_dir"
+  echo "prod-eu" >"$tf_custom_dir/environment"
+  tf_gcp_out=$(
+    cd "$sl_tmp"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      TF_DATA_DIR="$tf_custom_dir" GCLOUD_PROJECT="acme-prod-gcp" \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline render --columns 160"
+  )
+  assert_contains "$tf_gcp_out" "tf:prod-eu" "statusline reads Terraform workspace from TF_DATA_DIR"
+  assert_contains "$tf_gcp_out" "gcp:acme-prod-gcp" "statusline falls back to GCLOUD_PROJECT"
+
+  # Duplicate directory component highlights actual repo root, not outer matching directory
+  dup_repo="$sl_tmp/app/nested/app"
+  mkdir -p "$dup_repo/src"
+  git init -q -b main "$dup_repo"
+  dup_raw=$(
+    cd "$dup_repo/src"
+    TERM=xterm-256color XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" env -u NO_COLOR -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline render --raw --columns 140"
+  )
+  assert_contains "$dup_raw" "/app/n/%f%B%F{116}app%f%b%F{110}/src" "statusline highlights exact repo root when folder name repeats in path"
+
+  # --refresh / --no-refresh / ZSH_WORK_STATUSLINE_REFRESH persistence, override, reset, and validation
+  XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" zsh -fc "
+    source '$repo_dir/init.zsh'
+    work-statusline set --refresh 12 --save
+  " >/dev/null
+  ref_saved=$(
+    XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" zsh -fc "source '$repo_dir/init.zsh' && work-statusline status"
+  )
+  assert_contains "$ref_saved" "Refresh:    12s" "saved config persists --refresh interval"
+
+  ref_env=$(
+    XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" ZSH_WORK_STATUSLINE_REFRESH=off \
+      zsh -fc "source '$repo_dir/init.zsh' && work-statusline status"
+  )
+  assert_contains "$ref_env" "Refresh:    off" "ZSH_WORK_STATUSLINE_REFRESH=off overrides saved refresh interval"
+
+  XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" zsh -fc "
+    source '$repo_dir/init.zsh'
+    work-statusline set --no-refresh --save
+  " >/dev/null
+  ref_no=$(
+    XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" zsh -fc "source '$repo_dir/init.zsh' && work-statusline status"
+  )
+  assert_contains "$ref_no" "Refresh:    off" "work-statusline --no-refresh persists Refresh: off"
+
+  XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" zsh -fc "
+    source '$repo_dir/init.zsh'
+    work-statusline reset --save
+  " >/dev/null
+  ref_reset=$(
+    XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" zsh -fc "source '$repo_dir/init.zsh' && work-statusline status"
+  )
+  assert_contains "$ref_reset" "Refresh:    5s" "work-statusline reset restores default 5s refresh interval"
+
+  bad_ref_rc=0
+  zsh -fc "source '$repo_dir/init.zsh' && work-statusline set --refresh bogus" >/dev/null 2>&1 || bad_ref_rc=$?
+  assert_eq "$bad_ref_rc" "2" "work-statusline rejects invalid --refresh with exit code 2"
+
+  # 6i & 6j. Live PTY tests: shell-integration/venv resilience + live idle async refresh + stale WINCH refresh
+  if command -v python3 >/dev/null 2>&1; then
+    live_wt="$sl_tmp/live-wt"
+    mkdir -p "$live_wt"
+    git init -q -b main "$live_wt"
+    (
+      cd "$live_wt"
+      git config user.name "Test User"
+      git config user.email "test@example.com"
+      echo "hello" > file.txt
+      git add file.txt && git commit -q -m "initial"
+    )
+    live_kc="$sl_tmp/live-kubeconfig"
+    cat >"$live_kc" <<'EOF'
+apiVersion: v1
+kind: Config
+current-context: ctx-initial
+EOF
+
+    compat_out=$(
+      REPO_DIR="$repo_dir" SL_XDG="$sl_xdg" SL_HOME="$sl_home" LIVE_WT="$live_wt" OTHER_DIR="$sl_tmp" python3 - <<'PY'
+import os, pty, fcntl, termios, struct, time, select
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = "xterm-256color"
+    os.environ["NO_COLOR"] = "1"
+    os.environ["XDG_CONFIG_HOME"] = os.environ["SL_XDG"]
+    os.environ["HOME"] = os.environ["SL_HOME"]
+    os.environ["ZSH_WORK_STATUSLINE_REFRESH"] = "0"
+    for k in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT", "VIRTUAL_ENV", "CONDA_DEFAULT_ENV"):
+        os.environ.pop(k, None)
+    os.chdir(os.environ["LIVE_WT"])
+    os.execvp("zsh", ["zsh", "-f", "-i"])
+
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 110, 0, 0))
+
+def read_all(timeout=0.35):
+    out = b""
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], max(0.01, end - time.time()))
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+                if not chunk: break
+                out += chunk
+            except OSError:
+                break
+        elif out:
+            break
+    return out.decode("utf-8", "replace")
+
+read_all(0.4)
+# Simulate Ghostty/VS Code shell integration precmd wrapping PROMPT with real OSC 133;A / 133;B
+setup = (
+    "autoload -Uz add-zsh-hook\n"
+    "_fake_term_precmd() { [[ \"$PROMPT\" != *$'\\e]133;A'* ]] && PROMPT=\"%{$'\\e]133;A\\a'%}${PROMPT}%{$'\\e]133;B\\a'%}\"; }\n"
+    "add-zsh-hook precmd _fake_term_precmd\n"
+    f"source {os.environ['REPO_DIR']}/init.zsh\n"
+    "work-statusline on --icons ascii --refresh off\n"
+)
+os.write(fd, setup.encode())
+read_all(0.5)
+
+# Run a command and verify statusline stayed active AND kept OSC 133 markers
+os.write(fd, b'print -r -- "OSC_ACTIVE=${_zw_sl_active} HAS_133A=$([[ $PROMPT == *133\\;A* ]] && echo 1 || echo 0) HAS_MAIN=$([[ $PROMPT == *@main* ]] && echo 1 || echo 0)"\n')
+out1 = read_all(0.4)
+for line in out1.splitlines():
+    if line.strip().startswith("OSC_ACTIVE="):
+        print(line.strip())
+
+# Simulate Python venv activate (prepends "(.venv) " to PROMPT) and then deactivate (restores _OLD_VIRTUAL_PS1)
+os.write(fd, b'_OLD_VIRTUAL_PS1="$PROMPT"; export VIRTUAL_ENV="/tmp/myproj/.venv"; PROMPT="(.venv) $PROMPT"\n')
+read_all(0.4)
+os.write(fd, b'print -r -- "VENV_ACTIVE=${_zw_sl_active} HAS_PY=$([[ $PROMPT == *venv:myproj* ]] && echo 1 || echo 0) NO_DUP=$([[ $PROMPT != *"(.venv)"* ]] && echo 1 || echo 0) HAS_133A=$([[ $PROMPT == *133\\;A* ]] && echo 1 || echo 0)"\n')
+out2 = read_all(0.4)
+for line in out2.splitlines():
+    if line.strip().startswith("VENV_ACTIVE="):
+        print(line.strip())
+
+# Change directory while in venv, then deactivate (restoring old PROMPT from live-wt!)
+os.write(fd, f'cd "{os.environ["OTHER_DIR"]}"\n'.encode())
+read_all(0.4)
+os.write(fd, b'PROMPT="$_OLD_VIRTUAL_PS1"; unset VIRTUAL_ENV _OLD_VIRTUAL_PS1\n')
+read_all(0.4)
+os.write(fd, b'print -r -- "DEACT_ACTIVE=${_zw_sl_active} NO_PY=$([[ $PROMPT != *venv:myproj* ]] && echo 1 || echo 0) NO_MAIN=$([[ $PROMPT != *@main* ]] && echo 1 || echo 0)"\n')
+out3 = read_all(0.4)
+for line in out3.splitlines():
+    if line.strip().startswith("DEACT_ACTIVE="):
+        print(line.strip())
+
+# Verify stale snapshot on SIGWINCH refreshes time & state instead of replaying 20-minute-old data
+os.write(fd, f'cd "{os.environ["LIVE_WT"]}"\n'.encode())
+read_all(0.4)
+os.write(fd, b'_zw_sl_snap_epoch=$(( EPOCHSECONDS - 1200 )); _zw_sl_snap_time="00:00"\n')
+read_all(0.3)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 96, 0, 0))
+read_all(0.4)
+os.write(fd, b'print -r -- "WINCH_FRESH=$([[ $PROMPT != *00:00* ]] && echo 1 || echo 0) WINCH_133A=$([[ $PROMPT == *133\\;A* ]] && echo 1 || echo 0)"\n')
+out4 = read_all(0.4)
+for line in out4.splitlines():
+    if line.strip().startswith("WINCH_FRESH="):
+        print(line.strip())
+
+# Verify genuine user PROMPT override STILL steps aside cleanly
+os.write(fd, b'PROMPT="MY_USER_PROMPT> "\n')
+read_all(0.3)
+os.write(fd, b'print -r -- "USER_OVERRIDE_ACTIVE=${_zw_sl_active} USER_HAS_CUSTOM=$([[ $PROMPT == *MY_USER_PROMPT* && $PROMPT != *@main* ]] && echo 1 || echo 0)"\n')
+out5 = read_all(0.4)
+for line in out5.splitlines():
+    if line.strip().startswith("USER_OVERRIDE_ACTIVE="):
+        print(line.strip())
+
+os.write(fd, b"exit\n")
+read_all(0.2)
+os.close(fd)
+os.waitpid(pid, 0)
+PY
+    )
+    assert_contains "$compat_out" "OSC_ACTIVE=1 HAS_133A=1 HAS_MAIN=1" "statusline stays active and preserves OSC 133 shell-integration wrappers"
+    assert_contains "$compat_out" "VENV_ACTIVE=1 HAS_PY=1 NO_DUP=1 HAS_133A=1" "statusline survives Python venv PS1 wrapping without freezing or duplicating prefix"
+    assert_contains "$compat_out" "DEACT_ACTIVE=1 NO_PY=1 NO_MAIN=1" "statusline survives venv deactivate restoring _OLD_VIRTUAL_PS1 and updates to current state"
+    assert_contains "$compat_out" "WINCH_FRESH=1 WINCH_133A=1" "SIGWINCH refreshes stale snapshot instead of replaying 20-minute-old data"
+    assert_contains "$compat_out" "USER_OVERRIDE_ACTIVE=0 USER_HAS_CUSTOM=1" "statusline still steps aside cleanly when user sets a custom PROMPT"
+
+    # 6j. Live async idle refresh while sitting at prompt (zero Enter presses!)
+    live_async_out=$(
+      REPO_DIR="$repo_dir" SL_XDG="$sl_xdg" SL_HOME="$sl_home" LIVE_WT="$live_wt" LIVE_KC="$live_kc" python3 - <<'PY'
+import os, pty, fcntl, termios, struct, time, select, subprocess
+
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = "xterm-256color"
+    os.environ["NO_COLOR"] = "1"
+    os.environ["XDG_CONFIG_HOME"] = os.environ["SL_XDG"]
+    os.environ["HOME"] = os.environ["SL_HOME"]
+    os.environ["KUBECONFIG"] = os.environ["LIVE_KC"]
+    os.environ["ZSH_WORK_STATUSLINE_REFRESH"] = "1"
+    os.environ["ZSH_WORK_STATUSLINE_TIME"] = "seconds"
+    for k in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT", "VIRTUAL_ENV", "CONDA_DEFAULT_ENV"):
+        os.environ.pop(k, None)
+    os.chdir(os.environ["LIVE_WT"])
+    os.execvp("zsh", ["zsh", "-f", "-i"])
+
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+
+def read_all(timeout=0.35):
+    out = b""
+    end = time.time() + timeout
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], max(0.01, end - time.time()))
+        if r:
+            try:
+                chunk = os.read(fd, 4096)
+                if not chunk: break
+                out += chunk
+            except OSError:
+                break
+        elif out:
+            break
+    return out.decode("utf-8", "replace")
+
+read_all(0.4)
+os.write(fd, f"source {os.environ['REPO_DIR']}/init.zsh && work-statusline on --icons ascii --time seconds --refresh 1\n".encode())
+init_buf = read_all(0.5)
+
+# Type a partial command WITHOUT pressing Enter
+os.write(fd, b"print -r -- LIVE_BUF_INTACT")
+read_all(0.25)
+
+# While shell sits completely idle at prompt, mutate git worktree & kubeconfig externally!
+with open(os.path.join(os.environ["LIVE_WT"], "file.txt"), "a") as f:
+    f.write("external edit\n")
+with open(os.environ["LIVE_KC"], "w") as f:
+    f.write("apiVersion: v1\nkind: Config\ncurrent-context: ctx-live-updated\n")
+
+# Collect live idle updates over ~2.2 seconds without sending Enter
+live_stream = ""
+end = time.time() + 2.3
+while time.time() < end:
+    chunk = read_all(0.25)
+    if chunk:
+        live_stream += chunk
+    if "!1" in live_stream and "k8s:ctx-live-updated" in live_stream:
+        break
+
+print(f"IDLE_GIT_UPDATED={1 if '!1' in live_stream else 0}")
+print(f"IDLE_K8S_UPDATED={1 if 'k8s:ctx-live-updated' in live_stream else 0}")
+
+# Press Enter to execute the partial command we typed earlier — verifies BUFFER stayed intact!
+os.write(fd, b"\n")
+exec_out = read_all(0.4)
+print(f"BUF_INTACT={1 if 'LIVE_BUF_INTACT' in exec_out else 0}")
+
+os.write(fd, b'print -r -- "ASYNC_JOBS=${#jobstates} ASYNC_TIME_LIVE=$([[ $PROMPT == *[0-9][0-9]:[0-9][0-9]:[0-9][0-9]* ]] && echo 1 || echo 0)"\n')
+meta_out = read_all(0.4)
+for line in meta_out.splitlines():
+    if line.strip().startswith("ASYNC_JOBS="):
+        print(line.strip())
+
+# Capture child worker PID (if running) before exit to verify clean teardown on zshexit
+os.write(fd, b'print -r -- "SH_PID=$$"\n')
+pid_out = read_all(0.35)
+sh_pid = ""
+for line in pid_out.splitlines():
+    if line.strip().startswith("SH_PID="):
+        sh_pid = line.strip().split("=", 1)[1]
+
+os.write(fd, b"exit\n")
+read_all(0.3)
+os.close(fd)
+os.waitpid(pid, 0)
+time.sleep(0.15)
+# Ensure no orphaned child processes remain from that shell
+leftover = subprocess.run(["pgrep", "-P", sh_pid], capture_output=True, text=True).stdout.strip() if sh_pid else ""
+print(f"LEFTOVER_PROCS={0 if not leftover else 1}")
+PY
+    )
+    assert_contains "$live_async_out" "IDLE_GIT_UPDATED=1" "live idle refresh updates git status (!1) without pressing Enter"
+    assert_contains "$live_async_out" "IDLE_K8S_UPDATED=1" "live idle refresh updates k8s context without pressing Enter"
+    assert_contains "$live_async_out" "BUF_INTACT=1" "live idle refresh preserves user-typed command buffer intact"
+    assert_contains "$live_async_out" "ASYNC_JOBS=0" "live idle refresh worker does not pollute jobstates"
+    assert_contains "$live_async_out" "ASYNC_TIME_LIVE=1" "live idle refresh renders live HH:MM:SS clock"
+    assert_contains "$live_async_out" "LEFTOVER_PROCS=0" "live idle refresh leaves zero orphan processes on shell exit"
   fi
 }
 

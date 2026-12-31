@@ -3,7 +3,7 @@
 # Subcommands:
 #   auto-init | enable | disable | status | render | preview |
 #   set-option | reset | config-path | save-config | refresh |
-#   precmd | winch
+#   precmd | winch | async-apply | chpwd
 
 emulate -L zsh
 setopt local_options extended_glob pipe_fail no_sh_word_split no_local_traps
@@ -45,6 +45,22 @@ _zw_sl_is_valid_icons() {
 
 _zw_sl_is_valid_time() {
   [[ "$1" == (24h|12h|seconds|off) ]]
+}
+
+_zw_sl_normalize_refresh() {
+  # Normalize refresh interval ("off"|"0" or integer 1..3600) -> sets REPLY, returns 0/1.
+  local v="${(L)1}"
+  case "$v" in
+    0|off|false|no|disabled)
+      REPLY="0"
+      return 0
+      ;;
+  esac
+  if [[ "$v" == <-> ]] && (( 10#$v >= 1 && 10#$v <= 3600 )); then
+    REPLY="$(( 10#$v ))"
+    return 0
+  fi
+  return 1
 }
 
 _zw_sl_is_valid_segment() {
@@ -147,7 +163,15 @@ _zw_sl_init_defaults() {
   typeset -g _zw_sl_initialized=1
   typeset -g _zw_sl_active=0
   typeset -g _zw_sl_owned_prompt=""
+  typeset -g _zw_sl_owned_core=""
   typeset -g _zw_sl_owned_rprompt=""
+  typeset -g _zw_sl_wrap_pre=""
+  typeset -g _zw_sl_wrap_suf=""
+  typeset -g _zw_sl_init_core=""
+  typeset -g _zw_sl_venv_pin_core=""
+  typeset -g _zw_sl_prev_venv_sig=""
+  typeset -gA _zw_sl_known_cores=()
+  typeset -ga _zw_sl_known_cores_order=()
   typeset -g _zw_sl_saved_prompt=""
   typeset -g _zw_sl_saved_rprompt=""
   typeset -g _zw_sl_cmd_running=0
@@ -159,7 +183,12 @@ _zw_sl_init_defaults() {
   typeset -g _zw_sl_winch_hooked=0
   typeset -g _zw_sl_has_prev_winch=0
   typeset -g _zw_sl_last_cols=0
+  typeset -g _zw_sl_async_fd=""
+  typeset -g _zw_sl_async_pid=""
+  typeset -g _zw_sl_async_gen=0
+  typeset -g _zw_sl_git_has_show_stash=1
   typeset -g _zw_sl_snap_ready=0
+  typeset -g _zw_sl_snap_epoch=0
   typeset -g _zw_sl_snap_pwd=""
   typeset -g _zw_sl_snap_pwd_ro=0
   typeset -g _zw_sl_snap_g_in_repo=0
@@ -203,6 +232,7 @@ _zw_sl_init_defaults() {
   typeset -g _zw_sl_time="24h"
   typeset -g _zw_sl_threshold="2"
   typeset -g _zw_sl_transient="0"
+  typeset -g _zw_sl_refresh="5"
 
   # 1. Load persisted config file if present.
   _zw_sl_load_config_file
@@ -233,6 +263,11 @@ _zw_sl_init_defaults() {
     1|on|true|yes)  _zw_sl_transient="1" ;;
     0|off|false|no) _zw_sl_transient="0" ;;
   esac
+  if [[ -n "${ZSH_WORK_STATUSLINE_REFRESH:-}" ]]; then
+    if _zw_sl_normalize_refresh "$ZSH_WORK_STATUSLINE_REFRESH"; then
+      _zw_sl_refresh="$REPLY"
+    fi
+  fi
 }
 
 _zw_sl_load_config_file() {
@@ -286,6 +321,11 @@ _zw_sl_load_config_file() {
           0|off|false|no) _zw_sl_transient="0" ;;
         esac
         ;;
+      refresh)
+        if _zw_sl_normalize_refresh "$val"; then
+          _zw_sl_refresh="$REPLY"
+        fi
+        ;;
     esac
   done < "$cfg"
 }
@@ -306,14 +346,337 @@ _zw_sl_save_config_file() {
     print -r -- "time=${_zw_sl_time}"
     print -r -- "threshold=${_zw_sl_threshold}"
     print -r -- "transient=${_zw_sl_transient}"
+    print -r -- "refresh=${_zw_sl_refresh}"
     print -r -- "segments=${_zw_sl_segments}"
   } >| "$tmp" && command mv -f "$tmp" "$cfg"
+}
+
+_zw_sl_strip_invisible() {
+  # Remove zero-width %{...%} / %0{...%} blocks and bare OSC escape sequences -> sets REPLY.
+  local s="$1"
+  local out="" p1="" p2="" pref=""
+  while [[ -n "$s" ]]; do
+    if [[ "$s" == \%(|0)\{*\%\}* ]]; then
+      s="${s#*\%\}}"
+    elif [[ "$s" == $'\e]'* ]]; then
+      if [[ "$s" == *$'\a'* && ( "$s" != *$'\e\\'* || ${#s%%$'\a'*} -lt ${#s%%$'\e\\'*} ) ]]; then
+        s="${s#*$'\a'}"
+      elif [[ "$s" == *$'\e\\'* ]]; then
+        s="${s#*$'\e\\'}"
+      else
+        out+="${s[1]}"
+        s="${s[2,-1]}"
+      fi
+    elif [[ "$s" == *\%(|0)\{*\%\}* ]]; then
+      p1="${s%%\%\{*}"
+      p2="${s%%\%0\{*}"
+      pref="$p1"
+      (( ${#p2} < ${#p1} )) && pref="$p2"
+      out+="$pref"
+      s="${s:${#pref}}"
+    elif [[ "$s" == *$'\e]'* ]]; then
+      pref="${s%%$'\e]'*}"
+      out+="$pref"
+      s="${s:${#pref}}"
+    else
+      out+="$s"
+      break
+    fi
+  done
+  REPLY="$out"
+}
+
+_zw_sl_is_invisible_wrapper() {
+  local REPLY=""
+  _zw_sl_strip_invisible "$1"
+  [[ -z "$REPLY" ]]
+}
+
+_zw_sl_extract_edge_invisible() {
+  # Split leading and trailing invisible wrapper sequences from $1.
+  # Sets caller-scoped: edge_pre, edge_mid, edge_suf.
+  local s="$1"
+  local pre="" suf="" seg="" tmp=""
+  integer cut=0
+
+  # Peel leading invisible sequences (index-based slicing avoids glob hazards).
+  while [[ -n "$s" ]]; do
+    if [[ "$s" == \%(|0)\{*\%\}* ]]; then
+      tmp="${s#*\%\}}"
+      cut=$(( ${#s} - ${#tmp} ))
+      pre+="${s:0:$cut}"
+      s="$tmp"
+    elif [[ "$s" == $'\e]'* ]]; then
+      if [[ "$s" == *$'\a'* && ( "$s" != *$'\e\\'* || ${#s%%$'\a'*} -lt ${#s%%$'\e\\'*} ) ]]; then
+        tmp="${s#*$'\a'}"
+        cut=$(( ${#s} - ${#tmp} ))
+        pre+="${s:0:$cut}"
+        s="$tmp"
+      elif [[ "$s" == *$'\e\\'* ]]; then
+        tmp="${s#*$'\e\\'}"
+        cut=$(( ${#s} - ${#tmp} ))
+        pre+="${s:0:$cut}"
+        s="$tmp"
+      else
+        break
+      fi
+    else
+      break
+    fi
+  done
+
+  # Peel trailing invisible sequences (index-based slicing avoids glob hazards).
+  while [[ -n "$s" ]]; do
+    if [[ "$s" == *\%\} ]]; then
+      local head="${s%\%\}}"
+      if [[ "$head" == *\%0\{* && ( "$head" != *\%\{* || ${#head##*\%0\{} -lt ${#head##*\%\{} ) ]]; then
+        local tail_body="${head##*\%0\{}"
+        if [[ "$tail_body" != *\%\}* ]]; then
+          seg="%0{${tail_body}%}"
+          cut=$(( ${#s} - ${#seg} ))
+          suf="${seg}${suf}"
+          s="${s:0:$cut}"
+          continue
+        fi
+      elif [[ "$head" == *\%\{* ]]; then
+        local tail_body="${head##*\%\{}"
+        if [[ "$tail_body" != *\%\}* ]]; then
+          seg="%{${tail_body}%}"
+          cut=$(( ${#s} - ${#seg} ))
+          suf="${seg}${suf}"
+          s="${s:0:$cut}"
+          continue
+        fi
+      fi
+      break
+    elif [[ "$s" == *$'\a' && "$s" == *$'\e]'* ]]; then
+      local tail_osc="${s##*$'\e]'}"
+      if [[ "$tail_osc" == *$'\a' && "${tail_osc%$'\a'}" != *$'\a'* ]]; then
+        seg=$'\e]'"$tail_osc"
+        cut=$(( ${#s} - ${#seg} ))
+        suf="${seg}${suf}"
+        s="${s:0:$cut}"
+        continue
+      fi
+      break
+    elif [[ "$s" == *$'\e\\' && "$s" == *$'\e]'* ]]; then
+      local tail_osc="${s##*$'\e]'}"
+      if [[ "$tail_osc" == *$'\e\\' && "${tail_osc%$'\e\\'}" != *$'\e\\'* ]]; then
+        seg=$'\e]'"$tail_osc"
+        cut=$(( ${#s} - ${#seg} ))
+        suf="${seg}${suf}"
+        s="${s:0:$cut}"
+        continue
+      fi
+      break
+    else
+      break
+    fi
+  done
+
+  edge_pre="$pre"
+  edge_mid="$s"
+  edge_suf="$suf"
+}
+
+_zw_sl_record_owned_core() {
+  local core="$1"
+  [[ -n "$core" ]] || return 0
+  if (( ! ${+_zw_sl_known_cores[$core]} )); then
+    _zw_sl_known_cores[$core]=1
+    _zw_sl_known_cores_order+=("$core")
+    if (( ${#_zw_sl_known_cores_order} > 64 )); then
+      local oldest="${_zw_sl_known_cores_order[1]}"
+      _zw_sl_known_cores_order[1]=()
+      unset "_zw_sl_known_cores[$oldest]"
+    fi
+  fi
+}
+
+_zw_sl_matches_venv_prefix() {
+  # Check if $1 is a Python virtualenv / conda PS1 prefix like "(.venv) " or "(base) ".
+  local p="$1"
+  [[ -n "$p" ]] || return 1
+  if [[ -n "${VIRTUAL_ENV:-}" || -n "${CONDA_DEFAULT_ENV:-}" ]]; then
+    # Match "(name) " or "((name)) " with optional trailing space
+    if [[ "$p" == \([^\(\)$'\n']##\)[[:space:]]# ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+_zw_sl_check_prompt_ownership() {
+  # Determine whether current $PROMPT is still owned by zsh-work (including when wrapped by
+  # terminal shell integration %{...%} / OSC markers or venv/conda activate/deactivate).
+  # Sets caller-scoped: zw_is_owned (0|1), zw_wrap_pre, zw_wrap_suf.
+  setopt local_options extended_glob
+  zw_is_owned=0
+  zw_wrap_pre=""
+  zw_wrap_suf=""
+
+  local cur="${PROMPT:-}"
+  local owned="${_zw_sl_owned_prompt:-}"
+  local core="${_zw_sl_owned_core:-}"
+
+  if [[ -z "$owned" && -z "$core" ]]; then
+    zw_is_owned=1
+    return 0
+  fi
+
+  # Fast path 1: exact match to our last assigned PROMPT
+  if [[ -n "$owned" && "$cur" == "$owned" ]]; then
+    zw_is_owned=1
+    zw_wrap_pre="${_zw_sl_wrap_pre:-}"
+    zw_wrap_suf="${_zw_sl_wrap_suf:-}"
+    return 0
+  fi
+
+  # Fast path 2: exact match to our bare core (e.g. shell integration restored unwrapped PS1 on preexec)
+  if [[ -n "$core" && "$cur" == "$core" ]]; then
+    zw_is_owned=1
+    zw_wrap_pre=""
+    zw_wrap_suf=""
+    return 0
+  fi
+
+  # Fast path 3: exact match to a previously rendered or pinned core (e.g. venv deactivate restoring _OLD_VIRTUAL_PS1)
+  if [[ -n "$cur" ]] && {
+    (( ${+_zw_sl_known_cores[$cur]} )) ||
+    [[ -n "${_zw_sl_init_core:-}" && "$cur" == "$_zw_sl_init_core" ]] ||
+    [[ -n "${_zw_sl_venv_pin_core:-}" && "$cur" == "$_zw_sl_venv_pin_core" ]]
+  }; then
+    zw_is_owned=1
+    zw_wrap_pre=""
+    zw_wrap_suf=""
+    return 0
+  fi
+
+  # Extract any leading/trailing invisible shell-integration markers
+  local edge_pre="" edge_mid="" edge_suf=""
+  _zw_sl_extract_edge_invisible "$cur"
+
+  if [[ -n "$edge_mid" ]]; then
+    if [[ "$edge_mid" == "$core" ]] || (( ${+_zw_sl_known_cores[$edge_mid]} )) || \
+       [[ -n "${_zw_sl_init_core:-}" && "$edge_mid" == "$_zw_sl_init_core" ]] || \
+       [[ -n "${_zw_sl_venv_pin_core:-}" && "$edge_mid" == "$_zw_sl_venv_pin_core" ]]; then
+      zw_is_owned=1
+      zw_wrap_pre="$edge_pre"
+      zw_wrap_suf="$edge_suf"
+      return 0
+    fi
+  fi
+
+  # Check if current core is embedded with invisible / venv wrappers
+  if [[ -n "$core" && "$cur" == *"$core"* ]]; then
+    local pre="${cur%%"$core"*}"
+    local suf="${cur#*"$core"}"
+    if _zw_sl_is_invisible_wrapper "$suf"; then
+      if _zw_sl_is_invisible_wrapper "$pre"; then
+        zw_is_owned=1
+        zw_wrap_pre="$pre"
+        zw_wrap_suf="$suf"
+        return 0
+      fi
+      # Check invisible + venv/conda prefix (e.g. "(.venv) %{133;A%}" or "%{133;A%}(.venv) ")
+      local REPLY=""
+      _zw_sl_strip_invisible "$pre"
+      if _zw_sl_matches_venv_prefix "$REPLY"; then
+        # Preserve only the invisible parts of pre (not the duplicate "(.venv) ")
+        local keep_pre=""
+        local edge_pre="" edge_mid="" edge_suf=""
+        _zw_sl_extract_edge_invisible "$pre"
+        keep_pre="${edge_pre}${edge_suf}"
+        zw_is_owned=1
+        zw_wrap_pre="$keep_pre"
+        zw_wrap_suf="$suf"
+        return 0
+      fi
+    fi
+  fi
+
+  # General check: strip all invisible %{...%} / OSC sequences (even internal ones) and compare
+  local REPLY=""
+  _zw_sl_strip_invisible "$cur"
+  local stripped="$REPLY"
+  if [[ -n "$stripped" ]]; then
+    if [[ "$stripped" == "$core" ]] || (( ${+_zw_sl_known_cores[$stripped]} )) || \
+       [[ -n "${_zw_sl_init_core:-}" && "$stripped" == "$_zw_sl_init_core" ]] || \
+       [[ -n "${_zw_sl_venv_pin_core:-}" && "$stripped" == "$_zw_sl_venv_pin_core" ]]; then
+      zw_is_owned=1
+      zw_wrap_pre="$edge_pre"
+      zw_wrap_suf="$edge_suf"
+      return 0
+    fi
+    # Check venv/conda prefix before any known core (e.g. "(.venv) <core>")
+    if [[ -n "${VIRTUAL_ENV:-}" || -n "${CONDA_DEFAULT_ENV:-}" ]] && [[ "$stripped" == \([^\(\)$'\n']##\)[[:space:]]#* ]]; then
+      local after_venv="${stripped#\([^\(\)$'\n']##\)[[:space:]]#}"
+      if [[ -n "$after_venv" ]] && {
+        [[ "$after_venv" == "$core" ]] ||
+        (( ${+_zw_sl_known_cores[$after_venv]} )) ||
+        [[ -n "${_zw_sl_init_core:-}" && "$after_venv" == "$_zw_sl_init_core" ]] ||
+        [[ -n "${_zw_sl_venv_pin_core:-}" && "$after_venv" == "$_zw_sl_venv_pin_core" ]]
+      }; then
+        local keep_pre="$edge_pre" keep_suf="$edge_suf"
+        if [[ "$edge_mid" == \([^\(\)$'\n']##\)[[:space:]]#* ]]; then
+          local after_raw="${edge_mid#\([^\(\)$'\n']##\)[[:space:]]#}"
+          local edge_pre="" edge_mid="" edge_suf=""
+          _zw_sl_extract_edge_invisible "$after_raw"
+          keep_pre+="$edge_pre"
+        fi
+        zw_is_owned=1
+        zw_wrap_pre="$keep_pre"
+        zw_wrap_suf="$keep_suf"
+        return 0
+      fi
+    fi
+  fi
+
+  return 1
+}
+
+_zw_sl_apply_prompt() {
+  # Apply rendered core prompt/rprompt while preserving external invisible wrappers.
+  # Args: <core_prompt> <rprompt> <transient_core> <wrap_pre> <wrap_suf>
+  local core="$1"
+  local rp="$2"
+  local trans_core="$3"
+  local wpre="${4:-}"
+  local wsuf="${5:-}"
+
+  local full="${wpre}${core}${wsuf}"
+  local cur_venv_sig="${VIRTUAL_ENV:-}|${CONDA_DEFAULT_ENV:-}"
+  if [[ "$cur_venv_sig" != "${_zw_sl_prev_venv_sig:-}" ]]; then
+    if [[ -n "${VIRTUAL_ENV:-}" || -n "${CONDA_DEFAULT_ENV:-}" ]]; then
+      # Pin the last pre-venv core so `deactivate` restoring _OLD_VIRTUAL_PS1 always matches,
+      # even hundreds of commands later.
+      [[ -n "${_zw_sl_owned_core:-}" ]] && typeset -g _zw_sl_venv_pin_core="$_zw_sl_owned_core"
+    else
+      typeset -g _zw_sl_venv_pin_core=""
+    fi
+    typeset -g _zw_sl_prev_venv_sig="$cur_venv_sig"
+  fi
+  [[ -z "${_zw_sl_init_core:-}" && -n "$core" ]] && typeset -g _zw_sl_init_core="$core"
+  PROMPT="$full"
+  RPROMPT="$rp"
+  typeset -g _zw_sl_owned_core="$core"
+  typeset -g _zw_sl_owned_prompt="$full"
+  typeset -g _zw_sl_owned_rprompt="$rp"
+  typeset -g _zw_sl_wrap_pre="$wpre"
+  typeset -g _zw_sl_wrap_suf="$wsuf"
+  typeset -g _zw_sl_transient_prompt="$trans_core"
+  typeset -g _zw_sl_last_cols="${COLUMNS:-80}"
+  _zw_sl_record_owned_core "$core"
 }
 
 _zw_sl_is_stock_prompt() {
   # Return 0 if current PROMPT/PS1/RPROMPT and hooks look like unmodified shell defaults.
   local p="${PROMPT:-${PS1:-}}"
   local rp="${RPROMPT:-${RPS1:-}}"
+  local REPLY=""
+
+  _zw_sl_strip_invisible "$p"; p="$REPLY"
+  _zw_sl_strip_invisible "$rp"; rp="$REPLY"
 
   [[ -n "$rp" ]] && return 1
 
@@ -675,9 +1038,37 @@ _zw_sl_format_exit() {
 # Pure-zsh collectors (zero-fork outside git repos!)
 # ---------------------------------------------------------------------------
 
+_zw_sl_config_is_bare() {
+  # Pure-zsh check for `[core] bare = true` in a git config file (0 forks).
+  local cfg="$1"
+  [[ -r "$cfg" ]] || return 1
+  local line="" in_core=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line%%[#;]*}"
+    line="${line##[[:space:]]#}"
+    line="${line%%[[:space:]]#}"
+    [[ -z "$line" ]] && continue
+    if [[ "$line" == \[*\] ]]; then
+      if [[ "${(L)line}" == "[core]" ]]; then
+        in_core=1
+      else
+        in_core=0
+      fi
+    elif (( in_core )); then
+      if [[ "${(L)line}" == bare[[:space:]]#=[[:space:]]#(true|yes|1) ]]; then
+        return 0
+      elif [[ "${(L)line}" == bare[[:space:]]#=[[:space:]]#(false|no|0) ]]; then
+        return 1
+      fi
+    fi
+  done < "$cfg"
+  return 1
+}
+
 _zw_sl_find_git_repo() {
   # Pure-zsh walk-up to detect repo root, git_dir, git_common_dir, bare, linked worktree,
-  # and worktree count with zero forks in the common case.
+  # and active worktree count with zero forks in the common case.
   # Sets caller-scoped:
   #   g_in_repo g_is_bare g_in_git_dir g_is_linked_wt g_wt_root g_git_dir g_common_dir g_wt_count
   g_in_repo=0
@@ -688,6 +1079,9 @@ _zw_sl_find_git_repo() {
   g_git_dir=""
   g_common_dir=""
   g_wt_count=0
+
+  # Guard against deleted current working directory walking up into an unrelated parent repo.
+  [[ -d "$PWD" ]] || return 0
 
   local cur="${PWD:A}"
   local prev=""
@@ -703,8 +1097,10 @@ _zw_sl_find_git_repo() {
     elif [[ -f "$cur/.git" ]]; then
       line=""
       IFS= read -r line < "$cur/.git" 2>/dev/null || line=""
+      line="${line%$'\r'}"
       if [[ "$line" == "gitdir: "* ]]; then
         gd="${line#gitdir: }"
+        gd="${gd%%[[:space:]]#}"
         if [[ "$gd" != /* ]]; then
           gd="${cur}/${gd}"
         fi
@@ -715,6 +1111,8 @@ _zw_sl_find_git_repo() {
         if [[ -f "$gd/commondir" ]]; then
           cd_rel=""
           IFS= read -r cd_rel < "$gd/commondir" 2>/dev/null || cd_rel=""
+          cd_rel="${cd_rel%$'\r'}"
+          cd_rel="${cd_rel%%[[:space:]]#}"
           if [[ "$cd_rel" == /* ]]; then
             g_common_dir="${cd_rel:A}"
           else
@@ -727,13 +1125,9 @@ _zw_sl_find_git_repo() {
         else
           g_common_dir="$gd"
           # Handle .bare container layout where <project>/.git points to <project>/.bare
-          if [[ -f "$gd/config" ]]; then
-            local cfg_content=""
-            cfg_content="$(<"$gd/config")" 2>/dev/null || cfg_content=""
-            if [[ "$cfg_content" == *[[:space:]]bare[[:space:]]#=[[:space:]]#true* ]]; then
-              g_is_bare=1
-              g_wt_root="$cur"
-            fi
+          if _zw_sl_config_is_bare "$gd/config"; then
+            g_is_bare=1
+            g_wt_root="$cur"
           fi
         fi
         break
@@ -744,9 +1138,7 @@ _zw_sl_find_git_repo() {
       g_common_dir="$cur"
       if [[ "${cur:t}" == ".git" && -d "${cur:h}" ]]; then
         # Inside a non-bare repo's .git metadata directory
-        local cfg_content=""
-        cfg_content="$(<"$cur/config")" 2>/dev/null || cfg_content=""
-        if [[ "$cfg_content" == *[[:space:]]bare[[:space:]]#=[[:space:]]#true* ]]; then
+        if _zw_sl_config_is_bare "$cur/config"; then
           g_is_bare=1
           g_wt_root="$cur"
         else
@@ -767,26 +1159,52 @@ _zw_sl_find_git_repo() {
 
   (( ! g_in_repo )) && return 0
 
-  # Count active worktrees in pure zsh (zero forks).
-  local -a wt_entries=()
+  # Count active worktrees in pure zsh (zero forks), skipping stale/deleted prunable entries.
+  local linked_count=0
   if [[ -d "$g_common_dir/worktrees" ]]; then
-    wt_entries=("$g_common_dir"/worktrees/*(N/))
+    local wt_e="" wt_gd=""
+    for wt_e in "$g_common_dir"/worktrees/*(N/); do
+      if [[ -f "$wt_e/locked" ]]; then
+        (( linked_count++ ))
+        continue
+      fi
+      if [[ -r "$wt_e/gitdir" ]]; then
+        wt_gd=""
+        IFS= read -r wt_gd < "$wt_e/gitdir" 2>/dev/null || wt_gd=""
+        wt_gd="${wt_gd%$'\r'}"
+        if [[ -n "$wt_gd" ]]; then
+          [[ "$wt_gd" != /* ]] && wt_gd="${wt_e}/${wt_gd}"
+          [[ -e "$wt_gd" ]] && (( linked_count++ ))
+        fi
+      fi
+    done
   fi
-  local linked_count=${#wt_entries}
 
   local common_is_bare=$g_is_bare
-  if (( ! common_is_bare )) && [[ -f "$g_common_dir/config" ]]; then
-    local cfg_text=""
-    cfg_text="$(<"$g_common_dir/config")" 2>/dev/null || cfg_text=""
-    if [[ "$cfg_text" == *[[:space:]]bare[[:space:]]#=[[:space:]]#true* ]]; then
-      common_is_bare=1
-    fi
+  if (( ! common_is_bare )) && _zw_sl_config_is_bare "$g_common_dir/config"; then
+    common_is_bare=1
   fi
 
   if (( common_is_bare )); then
     g_wt_count=$linked_count
   else
     g_wt_count=$(( linked_count + 1 ))
+  fi
+}
+
+_zw_sl_read_head_file() {
+  # Pure-zsh fallback to populate g_branch / g_detached / g_oid from $g_git_dir/HEAD.
+  [[ -r "$g_git_dir/HEAD" ]] || return 0
+  local head_line=""
+  IFS= read -r head_line < "$g_git_dir/HEAD" 2>/dev/null || head_line=""
+  head_line="${head_line%$'\r'}"
+  if [[ "$head_line" == "ref: refs/heads/"* ]]; then
+    g_branch="${head_line#ref: refs/heads/}"
+  elif [[ "$head_line" == "ref: "* ]]; then
+    g_branch="${head_line#ref: }"
+  elif [[ -n "$head_line" ]]; then
+    g_detached=1
+    g_oid="${head_line:0:7}"
   fi
 }
 
@@ -800,18 +1218,7 @@ _zw_sl_collect_git() {
 
   # Bare repo or inside .git metadata directory: read HEAD directly (0 forks).
   if (( g_is_bare || g_in_git_dir )); then
-    if [[ -r "$g_git_dir/HEAD" ]]; then
-      local head_line=""
-      IFS= read -r head_line < "$g_git_dir/HEAD" 2>/dev/null || head_line=""
-      if [[ "$head_line" == "ref: refs/heads/"* ]]; then
-        g_branch="${head_line#ref: refs/heads/}"
-      elif [[ "$head_line" == "ref: "* ]]; then
-        g_branch="${head_line#ref: }"
-      elif [[ -n "$head_line" ]]; then
-        g_detached=1
-        g_oid="${head_line:0:7}"
-      fi
-    fi
+    _zw_sl_read_head_file
     return 0
   fi
 
@@ -820,6 +1227,7 @@ _zw_sl_collect_git() {
     local step="" total=""
     [[ -r "$g_git_dir/rebase-merge/msgnum" ]] && IFS= read -r step < "$g_git_dir/rebase-merge/msgnum"
     [[ -r "$g_git_dir/rebase-merge/end" ]] && IFS= read -r total < "$g_git_dir/rebase-merge/end"
+    step="${step%$'\r'}"; total="${total%$'\r'}"
     if [[ -n "$step" && -n "$total" ]]; then
       g_op="REBASE ${step}/${total}"
     else
@@ -829,6 +1237,7 @@ _zw_sl_collect_git() {
     local step="" total=""
     [[ -r "$g_git_dir/rebase-apply/next" ]] && IFS= read -r step < "$g_git_dir/rebase-apply/next"
     [[ -r "$g_git_dir/rebase-apply/last" ]] && IFS= read -r total < "$g_git_dir/rebase-apply/last"
+    step="${step%$'\r'}"; total="${total%$'\r'}"
     if [[ -f "$g_git_dir/rebase-apply/rebasing" ]]; then
       g_op="REBASE${step:+ ${step}/${total}}"
     elif [[ -f "$g_git_dir/rebase-apply/applying" ]]; then
@@ -836,6 +1245,8 @@ _zw_sl_collect_git() {
     else
       g_op="AM/REBASE"
     fi
+  elif [[ -f "$g_git_dir/REBASE_HEAD" ]]; then
+    g_op="REBASE"
   elif [[ -f "$g_git_dir/MERGE_HEAD" ]]; then
     g_op="MERGE"
   elif [[ -f "$g_git_dir/CHERRY_PICK_HEAD" ]]; then
@@ -846,163 +1257,256 @@ _zw_sl_collect_git() {
     g_op="BISECT"
   fi
 
-  # Count stashes in pure zsh (0 forks).
-  if [[ -r "$g_common_dir/logs/refs/stash" ]]; then
-    local -a stash_lines=("${(@f)$(<"$g_common_dir/logs/refs/stash")}")
-    stash_lines=(${stash_lines:#})
-    g_stash=${#stash_lines}
-  fi
-
   # Single fast git call (--no-optional-locks prevents index.lock contention).
   if (( ! $+commands[git] )); then
+    _zw_sl_read_head_file
     return 0
   fi
 
-  local -a git_cmd=(command git --no-optional-locks status --porcelain=v2 --branch)
+  local -a git_base=(command git --no-optional-locks -C "$PWD" status --porcelain=v2 --branch)
   if [[ "${ZSH_WORK_STATUSLINE_GIT_UNTRACKED:-1}" == "0" ]]; then
-    git_cmd+=(--untracked-files=no)
+    git_base+=(--untracked-files=no)
   fi
 
-  local has_ab=0
-  local line="" xy="" x="" y="" ab=""
-  while IFS= read -r line; do
-    case "$line" in
-      "# branch.oid (initial)")
-        g_unborn=1
-        ;;
-      "# branch.oid "*)
-        g_oid="${${line#\# branch.oid }:0:7}"
-        ;;
-      "# branch.head (detached)")
-        g_detached=1
-        ;;
-      "# branch.head "*)
-        g_branch="${line#\# branch.head }"
-        ;;
-      "# branch.upstream "*)
-        g_upstream="${line#\# branch.upstream }"
-        ;;
-      "# branch.ab "*)
-        has_ab=1
-        ab="${line#\# branch.ab }"
-        local ab_a="${ab%% *}"
-        local ab_b="${ab##* }"
-        g_ahead="${ab_a#+}"
-        g_behind="${ab_b#-}"
-        [[ "$g_ahead" == <-> ]] || g_ahead=0
-        [[ "$g_behind" == <-> ]] || g_behind=0
-        ;;
-      1\ *|2\ *)
-        xy="${line[3,4]}"
-        x="${xy[1]}"
-        y="${xy[2]}"
-        [[ "$x" != "." && "$x" != " " ]] && (( g_staged++ ))
-        [[ "$y" != "." && "$y" != " " ]] && (( g_modified++ ))
-        ;;
-      u\ *)
-        (( g_conflicts++ ))
-        ;;
-      \?\ *)
-        (( g_untracked++ ))
-        ;;
-    esac
-  done < <("${git_cmd[@]}" 2>/dev/null)
+  local -a git_cmd=("${git_base[@]}")
+  local used_show_stash=0
+  if (( ${_zw_sl_git_has_show_stash:-1} )); then
+    git_cmd+=(--show-stash)
+    used_show_stash=1
+  fi
 
-  if [[ -n "$g_upstream" && ! has_ab && ! g_unborn ]]; then
+  local git_out="" git_rc=0
+  git_out="$("${git_cmd[@]}" 2>/dev/null)" || git_rc=$?
+  if (( git_rc != 0 && used_show_stash )); then
+    # Graceful fallback for older git (< 2.26) without --show-stash.
+    git_rc=0
+    git_out="$("${git_base[@]}" 2>/dev/null)" || git_rc=$?
+    if (( git_rc == 0 )); then
+      _zw_sl_git_has_show_stash=0
+      used_show_stash=0
+    fi
+  fi
+
+  local has_ab=0 got_header=0
+  local line="" xy="" x="" y="" ab=""
+  if [[ -n "$git_out" ]]; then
+    for line in "${(@f)git_out}"; do
+      case "$line" in
+        "# branch.oid (initial)")
+          got_header=1
+          g_unborn=1
+          ;;
+        "# branch.oid "*)
+          got_header=1
+          g_oid="${${line#\# branch.oid }:0:7}"
+          ;;
+        "# branch.head (detached)")
+          got_header=1
+          g_detached=1
+          ;;
+        "# branch.head "*)
+          got_header=1
+          g_branch="${line#\# branch.head }"
+          ;;
+        "# branch.upstream "*)
+          got_header=1
+          g_upstream="${line#\# branch.upstream }"
+          ;;
+        "# branch.ab "*)
+          got_header=1
+          has_ab=1
+          ab="${line#\# branch.ab }"
+          local ab_a="${ab%% *}"
+          local ab_b="${ab##* }"
+          g_ahead="${ab_a#+}"
+          g_behind="${ab_b#-}"
+          [[ "$g_ahead" == <-> ]] || g_ahead=0
+          [[ "$g_behind" == <-> ]] || g_behind=0
+          ;;
+        "# stash "*)
+          g_stash="${line#\# stash }"
+          [[ "$g_stash" == <-> ]] || g_stash=0
+          ;;
+        1\ *|2\ *)
+          xy="${line[3,4]}"
+          x="${xy[1]}"
+          y="${xy[2]}"
+          [[ "$x" != "." && "$x" != " " ]] && (( g_staged++ ))
+          [[ "$y" != "." && "$y" != " " ]] && (( g_modified++ ))
+          ;;
+        u\ *)
+          (( g_conflicts++ ))
+          ;;
+        \?\ *)
+          (( g_untracked++ ))
+          ;;
+      esac
+    done
+  fi
+
+  # Fallback to reading HEAD if git status failed or emitted no branch header.
+  if (( ! got_header )); then
+    _zw_sl_read_head_file
+  fi
+
+  # Fallback stash count only for older git (< 2.26) where --show-stash is unsupported.
+  if (( ! used_show_stash && g_stash == 0 )) && [[ -r "$g_common_dir/logs/refs/stash" ]]; then
+    local has_stash_ref=0
+    if [[ -f "$g_common_dir/refs/stash" ]]; then
+      has_stash_ref=1
+    elif [[ -r "$g_common_dir/packed-refs" ]]; then
+      local pr=""
+      pr="$(<"$g_common_dir/packed-refs")" 2>/dev/null || pr=""
+      [[ "$pr" == *" refs/stash"* ]] && has_stash_ref=1
+    fi
+    if (( has_stash_ref )); then
+      local -a stash_lines=("${(@f)$(<"$g_common_dir/logs/refs/stash")}")
+      stash_lines=(${stash_lines:#})
+      g_stash=${#stash_lines}
+    fi
+  fi
+
+  if [[ -n "$g_upstream" ]] && (( ! has_ab && ! g_unborn )); then
     g_gone=1
   fi
 }
 
+_zw_sl_yaml_scalar() {
+  # Parse a simple YAML scalar value (stripping quotes and unquoted comments) -> sets REPLY.
+  local v="$1"
+  v="${v%$'\r'}"
+  v="${v##[[:space:]]#}"
+  if [[ "$v" == \"* ]]; then
+    v="${v#\"}"
+    v="${v%%\"*}"
+  elif [[ "$v" == \'* ]]; then
+    v="${v#\'}"
+    v="${v%%\'*}"
+  else
+    [[ "$v" == \#* ]] && v=""
+    v="${v%%[[:space:]]#\#*}"
+    v="${v%%[[:space:]]#}"
+  fi
+  [[ "$v" == ("null"|"~") ]] && v=""
+  REPLY="$v"
+}
+
 _zw_sl_collect_k8s() {
-  # Pure-zsh kubeconfig parser with mtime caching (zero kubectl forks).
+  # Pure-zsh multi-file kubeconfig parser with mtime+size+inode caching (zero kubectl forks).
   # Sets caller-scoped: k8s_ctx k8s_ns
   k8s_ctx=""
   k8s_ns=""
 
   local cfg_list="${KUBECONFIG:-$HOME/.kube/config}"
-  local cfg="" found=""
+  local cfg=""
+  local -a cfg_files=()
   for cfg in ${(s.:.)cfg_list}; do
     [[ -n "$cfg" && -r "$cfg" ]] || continue
-    found="$cfg"
-    break
+    cfg_files+=("$cfg")
   done
-  [[ -n "$found" ]] || return 0
+  if (( ${#cfg_files} == 0 )); then
+    _zw_sl_kube_cache_key=""
+    _zw_sl_kube_cache_ctx=""
+    _zw_sl_kube_cache_ns=""
+    return 0
+  fi
 
-  local mtime=""
+  local cache_key="" cache_ok=1
   if zmodload -F zsh/stat b:zstat 2>/dev/null; then
     local -A st=()
-    zstat -H st "$found" 2>/dev/null && mtime="${st[mtime]:-}"
+    for cfg in "${cfg_files[@]}"; do
+      st=()
+      if zstat -H st "$cfg" 2>/dev/null && [[ -n "${st[mtime]:-}" ]]; then
+        cache_key+="${cfg}:${st[mtime]}:${st[size]:-}:${st[inode]:-}|"
+      else
+        cache_ok=0
+        break
+      fi
+    done
+  else
+    cache_ok=0
   fi
-  local cache_key="${found}:${mtime}"
-  if [[ -n "$mtime" && "$cache_key" == "${_zw_sl_kube_cache_key:-}" ]]; then
+
+  if (( cache_ok )) && [[ -n "$cache_key" && "$cache_key" == "${_zw_sl_kube_cache_key:-}" ]]; then
     k8s_ctx="${_zw_sl_kube_cache_ctx:-}"
     k8s_ns="${_zw_sl_kube_cache_ns:-}"
     return 0
   fi
 
-  local line="" ctx="" in_contexts=0 cur_name="" cur_ns=""
+  local line="" ctx="" REPLY=""
   local -A ctx_ns_map=()
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" == current-context:* ]]; then
-      if (( in_contexts )); then
-        [[ -n "$cur_name" && -n "$cur_ns" ]] && ctx_ns_map[$cur_name]="$cur_ns"
-        in_contexts=0
-      fi
-      ctx="${line#current-context:}"
-      ctx="${ctx##[[:space:]]#}"
-      ctx="${ctx%%[[:space:]]#}"
-      ctx="${ctx#[\"\']}"
-      ctx="${ctx%[\"\']}"
-    elif [[ "$line" == contexts:* ]]; then
-      in_contexts=1
-      cur_name=""
-      cur_ns=""
-    elif (( in_contexts )); then
-      # New top-level YAML key ends the contexts list (must not start with space or '-').
-      if [[ "$line" == [A-Za-z_][A-Za-z0-9_-]#:* ]]; then
-        [[ -n "$cur_name" && -n "$cur_ns" ]] && ctx_ns_map[$cur_name]="$cur_ns"
-        in_contexts=0
-        continue
-      fi
-
-      # New YAML list item under contexts: flush previous entry before parsing this line.
-      if [[ "$line" == [[:space:]]#-[[:space:]]* ]]; then
-        [[ -n "$cur_name" && -n "$cur_ns" ]] && ctx_ns_map[$cur_name]="$cur_ns"
-        cur_name=""
-        cur_ns=""
-      fi
-
-      local trimmed="${line##[[:space:]]#}"
-      [[ "$trimmed" == -[[:space:]]* ]] && trimmed="${trimmed##-[[:space:]]#}"
-      if [[ "$trimmed" == name:* ]]; then
-        # Only accept context-entry name (indent <= 4), not nested fields.
-        local lead="${line%%[^[:space:]\-]*}"
-        if (( ${#lead} <= 4 )); then
-          local nval="${trimmed#name:}"
-          nval="${nval##[[:space:]]#}"
-          nval="${nval%%[[:space:]]#}"
-          nval="${nval#[\"\']}"
-          nval="${nval%[\"\']}"
-          cur_name="$nval"
+  for cfg in "${cfg_files[@]}"; do
+    local in_contexts=0 cur_name="" cur_ns=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      if [[ "$line" == current-context:* ]]; then
+        if (( in_contexts )); then
+          if [[ -n "$cur_name" && -n "$cur_ns" ]] && (( ! ${+ctx_ns_map[$cur_name]} )); then
+            ctx_ns_map[$cur_name]="$cur_ns"
+          fi
+          in_contexts=0
         fi
-      elif [[ "$trimmed" == namespace:* ]]; then
-        local nsval="${trimmed#namespace:}"
-        nsval="${nsval##[[:space:]]#}"
-        nsval="${nsval%%[[:space:]]#}"
-        nsval="${nsval#[\"\']}"
-        nsval="${nsval%[\"\']}"
-        cur_ns="$nsval"
-      fi
-    fi
-  done < "$found"
+        if [[ -z "$ctx" ]]; then
+          _zw_sl_yaml_scalar "${line#current-context:}"
+          [[ -n "$REPLY" ]] && ctx="$REPLY"
+        fi
+      elif [[ "$line" == contexts:* ]]; then
+        local ctx_rest="${line#contexts:}"
+        ctx_rest="${ctx_rest%%[[:space:]]#\#*}"
+        ctx_rest="${ctx_rest##[[:space:]]#}"
+        ctx_rest="${ctx_rest%%[[:space:]]#}"
+        if [[ -z "$ctx_rest" ]]; then
+          in_contexts=1
+          cur_name=""
+          cur_ns=""
+        else
+          in_contexts=0
+        fi
+      elif (( in_contexts )); then
+        # New top-level YAML key ends the contexts list (must not start with space or '-').
+        if [[ "$line" == [A-Za-z_][A-Za-z0-9_-]#:* ]]; then
+          if [[ -n "$cur_name" && -n "$cur_ns" ]] && (( ! ${+ctx_ns_map[$cur_name]} )); then
+            ctx_ns_map[$cur_name]="$cur_ns"
+          fi
+          in_contexts=0
+          continue
+        fi
 
-  if (( in_contexts )) && [[ -n "$cur_name" && -n "$cur_ns" ]]; then
-    ctx_ns_map[$cur_name]="$cur_ns"
-  fi
+        # New YAML list item under contexts: flush previous entry before parsing this line.
+        if [[ "$line" == [[:space:]]#-[[:space:]]* ]]; then
+          if [[ -n "$cur_name" && -n "$cur_ns" ]] && (( ! ${+ctx_ns_map[$cur_name]} )); then
+            ctx_ns_map[$cur_name]="$cur_ns"
+          fi
+          cur_name=""
+          cur_ns=""
+        fi
+
+        local trimmed="${line##[[:space:]]#}"
+        [[ "$trimmed" == -[[:space:]]* ]] && trimmed="${trimmed##-[[:space:]]#}"
+        if [[ "$trimmed" == name:* ]]; then
+          # Only accept context-entry name (indent <= 4), not nested fields.
+          local lead="${line%%[^[:space:]\-]*}"
+          if (( ${#lead} <= 4 )); then
+            _zw_sl_yaml_scalar "${trimmed#name:}"
+            cur_name="$REPLY"
+          fi
+        elif [[ "$trimmed" == namespace:* ]]; then
+          _zw_sl_yaml_scalar "${trimmed#namespace:}"
+          cur_ns="$REPLY"
+        fi
+      fi
+    done < "$cfg"
+
+    if (( in_contexts )) && [[ -n "$cur_name" && -n "$cur_ns" ]] && (( ! ${+ctx_ns_map[$cur_name]} )); then
+      ctx_ns_map[$cur_name]="$cur_ns"
+    fi
+  done
 
   k8s_ctx="$ctx"
-  k8s_ns="${ctx_ns_map[$ctx]:-}"
-  if [[ -n "$mtime" ]]; then
+  if [[ -n "$ctx" ]]; then
+    k8s_ns="${ctx_ns_map[$ctx]:-}"
+  fi
+  if (( cache_ok )) && [[ -n "$cache_key" ]]; then
     _zw_sl_kube_cache_key="$cache_key"
     _zw_sl_kube_cache_ctx="$k8s_ctx"
     _zw_sl_kube_cache_ns="$k8s_ns"
@@ -1011,7 +1515,7 @@ _zw_sl_collect_k8s() {
 
 _zw_sl_cached_tool_version() {
   # Args: <tool: node|go|rustc> -> sets REPLY (e.g. 22.11, 1.24, 1.85) or empty.
-  # Never invokes slow version-manager shims; caches real binaries by resolved path + mtime.
+  # Never invokes slow version-manager shims; caches real binaries by resolved path + stat.
   local -a match mbegin mend
   local tool="$1"
   REPLY=""
@@ -1032,12 +1536,12 @@ _zw_sl_cached_tool_version() {
   [[ "$bin" == */shims/* ]] && return 0
 
   local real_bin="${bin:A}"
-  local mtime=""
+  local stat_sig=""
   if zmodload -F zsh/stat b:zstat 2>/dev/null; then
     local -A st=()
-    zstat -H st "$real_bin" 2>/dev/null && mtime="${st[mtime]:-}"
+    zstat -H st "$real_bin" 2>/dev/null && stat_sig="${st[mtime]:-}:${st[size]:-}:${st[inode]:-}"
   fi
-  local key="${tool}:${real_bin}:${mtime}"
+  local key="${tool}:${real_bin}:${stat_sig}"
   if (( ${+_zw_sl_ver_cache[$key]} )); then
     REPLY="${_zw_sl_ver_cache[$key]}"
     return 0
@@ -1083,11 +1587,13 @@ _zw_sl_collect_langs() {
     _zw_sl_cached_tool_version rustc
     [[ -n "$REPLY" ]] && lang_items+=("${ic[rust]}${REPLY}")
   fi
+  local tf_dir="${TF_DATA_DIR:-$PWD/.terraform}"
   if [[ -n "${TF_WORKSPACE:-}" ]]; then
     lang_items+=("${ic[tf]}${TF_WORKSPACE}")
-  elif [[ -d "$PWD/.terraform" && -r "$PWD/.terraform/environment" ]]; then
+  elif [[ -d "$tf_dir" && -r "$tf_dir/environment" ]]; then
     local tfw=""
-    IFS= read -r tfw < "$PWD/.terraform/environment" 2>/dev/null || tfw=""
+    IFS= read -r tfw < "$tf_dir/environment" 2>/dev/null || tfw=""
+    tfw="${tfw%$'\r'}"
     [[ -n "$tfw" && "$tfw" != "default" ]] && lang_items+=("${ic[tf]}${tfw}")
   fi
 }
@@ -1270,12 +1776,53 @@ _zw_sl_format_dir() {
     fi
   fi
 
-  # Highlight the repository root basename when inside a git repo.
+  # Highlight the exact repository root component when inside a git repo.
   if (( g_in_repo )) && [[ -n "$g_wt_root" ]]; then
     local root_name="${g_wt_root:t}"
-    if [[ -n "$root_name" && "$disp" == *"$root_name"* ]]; then
-      local pre="${disp%%"$root_name"*}"
-      local post="${disp#*"$root_name"}"
+    local matched_root=0
+    local pre="" post=""
+    if [[ -n "$root_name" ]]; then
+      local rel_tail=""
+      if [[ "$pwd_real" == "$g_wt_root" ]]; then
+        rel_tail=""
+      elif [[ "$pwd_real" == "$g_wt_root/"* ]]; then
+        rel_tail="/${pwd_real#$g_wt_root/}"
+      fi
+
+      local exact_suffix="${root_name}${rel_tail}"
+      if [[ "$disp" == "$exact_suffix" ]]; then
+        pre=""
+        post="$rel_tail"
+        matched_root=1
+      elif [[ "$disp" == *"/${exact_suffix}" ]]; then
+        integer pre_len=$(( ${#disp} - ${#exact_suffix} ))
+        pre="${disp:0:$pre_len}"
+        post="$rel_tail"
+        matched_root=1
+      elif [[ "$disp" == *"/${root_name}/"* ]]; then
+        # Fallback for shortened paths: match the rightmost path component equal to root_name.
+        local tail_part="${disp##*/"${root_name}"/}"
+        integer root_start=$(( ${#disp} - ${#tail_part} - ${#root_name} - 1 ))
+        pre="${disp:0:$root_start}"
+        post="/${tail_part}"
+        matched_root=1
+      elif [[ "$disp" == *"/${root_name}" ]]; then
+        integer pre_len=$(( ${#disp} - ${#root_name} ))
+        pre="${disp:0:$pre_len}"
+        post=""
+        matched_root=1
+      elif [[ "$disp" == "${root_name}/"* ]]; then
+        pre=""
+        post="${disp#"${root_name}"}"
+        matched_root=1
+      elif [[ "$disp" == "$root_name" ]]; then
+        pre=""
+        post=""
+        matched_root=1
+      fi
+    fi
+
+    if (( matched_root )); then
       local esc_pre="" esc_root="" esc_post=""
       _zw_sl_escape "$pre" "$psubst"; esc_pre="$REPLY"
       _zw_sl_escape "$root_name" "$psubst"; esc_root="$REPLY"
@@ -1769,6 +2316,7 @@ _zw_sl_build_prompt() {
   if (( use_snap && _zw_sl_snap_ready )); then
     cur_pwd="$_zw_sl_snap_pwd"
     cur_ro="$_zw_sl_snap_pwd_ro"
+    [[ ! -w "$cur_pwd" ]] && cur_ro=1 || cur_ro=0
     g_in_repo="$_zw_sl_snap_g_in_repo"
     g_is_bare="$_zw_sl_snap_g_is_bare"
     g_in_git_dir="$_zw_sl_snap_g_in_git_dir"
@@ -1794,8 +2342,21 @@ _zw_sl_build_prompt() {
     lang_items=("${_zw_sl_snap_lang_items[@]}")
     exit_code="$_zw_sl_snap_exit"
     dur_raw="$_zw_sl_snap_dur"
-    job_count="$_zw_sl_snap_jobs"
-    time_str="$_zw_sl_snap_time"
+    # Always refresh zero-fork live shell telemetry (jobs & clock) even on snapshot renders.
+    if (( ${+seg_on[jobs]} )); then
+      job_count=${#jobstates}
+    fi
+    if (( ${+seg_on[time]} )) && [[ "$_zw_sl_time" != "off" && "$style" != "minimal" ]]; then
+      zmodload zsh/datetime 2>/dev/null || true
+      case "$_zw_sl_time" in
+        12h)     strftime -s time_str '%I:%M%p' "$EPOCHSECONDS" 2>/dev/null || time_str="" ;;
+        seconds) strftime -s time_str '%H:%M:%S' "$EPOCHSECONDS" 2>/dev/null || time_str="" ;;
+        *)       strftime -s time_str '%H:%M' "$EPOCHSECONDS" 2>/dev/null || time_str="" ;;
+      esac
+    fi
+    _zw_sl_snap_pwd_ro="$cur_ro"
+    _zw_sl_snap_jobs="$job_count"
+    _zw_sl_snap_time="$time_str"
   else
     [[ ! -w "$cur_pwd" ]] && cur_ro=1
     if (( demo_mode )); then
@@ -1827,8 +2388,8 @@ _zw_sl_build_prompt() {
     if (( ${+seg_on[lang]} )) && [[ "$style" != "minimal" ]]; then
       _zw_sl_collect_langs
     fi
+    zmodload zsh/datetime 2>/dev/null || true
     if (( ${+seg_on[time]} )) && [[ "$_zw_sl_time" != "off" && "$style" != "minimal" ]]; then
-      zmodload zsh/datetime 2>/dev/null
       case "$_zw_sl_time" in
         12h)     strftime -s time_str '%I:%M%p' "$EPOCHSECONDS" 2>/dev/null || time_str="" ;;
         seconds) strftime -s time_str '%H:%M:%S' "$EPOCHSECONDS" 2>/dev/null || time_str="" ;;
@@ -1838,6 +2399,7 @@ _zw_sl_build_prompt() {
 
     if (( save_snap )); then
       _zw_sl_snap_ready=1
+      _zw_sl_snap_epoch="${EPOCHSECONDS:-0}"
       _zw_sl_snap_pwd="$cur_pwd"
       _zw_sl_snap_pwd_ro="$cur_ro"
       _zw_sl_snap_g_in_repo="$g_in_repo"
@@ -2006,7 +2568,7 @@ _zw_sl_build_prompt() {
 
   # 11. GCP project
   if (( ${+seg_on[gcp]} )); then
-    local gcp_proj="${CLOUDSDK_CORE_PROJECT:-${GOOGLE_CLOUD_PROJECT:-}}"
+    local gcp_proj="${CLOUDSDK_CORE_PROJECT:-${GOOGLE_CLOUD_PROJECT:-${GCLOUD_PROJECT:-}}}"
     if [[ -n "$gcp_proj" ]]; then
       local c_txt=""
       if [[ "$icons" == "nerd" ]]; then
@@ -2445,6 +3007,369 @@ _zw_sl_build_prompt() {
 }
 
 # ---------------------------------------------------------------------------
+# Live non-blocking async idle refresh (zle -F -w + pure-zsh zselect worker)
+# ---------------------------------------------------------------------------
+
+_zw_sl_can_reset_prompt() {
+  # Only redraw inside ZLE on the primary prompt in normal editing state (never in PS2,
+  # completion menuselect, incremental history search, or vared).
+  (( $+builtins[zle] )) || return 1
+  zle 2>/dev/null || return 1
+  [[ "${CONTEXT:-start}" == "start" ]] || return 1
+  [[ -z "${PREBUFFER:-}" ]] || return 1
+  case "${KEYMAP:-main}" in
+    menuselect|isearch|command) return 1 ;;
+  esac
+  return 0
+}
+
+_zw_sl_stop_async() {
+  # Cleanly unregister zle -F, drain any pending PID handshake, close fd, and stop child.
+  local fd="${_zw_sl_async_fd:-}"
+  local pid="${_zw_sl_async_pid:-}"
+  _zw_sl_async_fd=""
+  _zw_sl_async_pid=""
+
+  if [[ -n "$fd" ]]; then
+    if [[ -z "$pid" ]] && zmodload zsh/zselect 2>/dev/null && zselect -t 0 -r "$fd" 2>/dev/null; then
+      local hk="" hgen="" hpid="" hend=""
+      if IFS= read -r -d '' -u "$fd" hk 2>/dev/null && [[ "$hk" == "P" ]]; then
+        IFS= read -r -d '' -u "$fd" hgen 2>/dev/null || true
+        IFS= read -r -d '' -u "$fd" hpid 2>/dev/null || true
+        IFS= read -r -d '' -u "$fd" hend 2>/dev/null || true
+        if [[ "$hend" == "END" && "$hpid" == <-> ]] && (( hpid > 1 && hpid != $$ )); then
+          pid="$hpid"
+        fi
+      fi
+    fi
+    if (( $+builtins[zle] )); then
+      zle -F "$fd" 2>/dev/null || true
+    fi
+    exec {fd}<&- 2>/dev/null || true
+  fi
+
+  if [[ "$pid" == <-> ]] && (( pid > 1 && pid != $$ )); then
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
+}
+
+_zw_sl_async_worker() {
+  # Runs in a background process-substitution subshell (zero jobstates pollution).
+  # Emits atomic NUL-delimited packets (< PIPE_BUF) on stdout:
+  #   P\0<gen>\0<pid>\0END\0   - child PID handshake
+  #   T\0<gen>\0END\0          - clock/jobs-only tick (zero forks)
+  #   S\0<gen>\0<fields...>\0END\0 - full external state snapshot (git/worktree/k8s/lang/ro)
+  local gen="$1"
+  local refresh="$2"
+  local style="$3"
+  local icons="$4"
+  local time_fmt="$5"
+  local segs_csv="$6"
+  local parent_pid="$7"
+
+  emulate -L zsh
+  setopt local_options extended_glob pipe_fail no_sh_word_split
+  local LC_NUMERIC=C
+  trap 'exit 0' TERM HUP INT PIPE
+
+  zmodload zsh/datetime 2>/dev/null || true
+  local has_zselect=0
+  zmodload zsh/zselect 2>/dev/null && has_zselect=1
+
+  local my_pid=""
+  if zmodload zsh/system 2>/dev/null && [[ -n "${sysparams[pid]:-}" ]]; then
+    my_pid="${sysparams[pid]}"
+  else
+    my_pid="$(command sh -c 'echo $PPID' 2>/dev/null || true)"
+  fi
+
+  if [[ "$my_pid" == <-> ]] && (( my_pid > 1 && my_pid != parent_pid )); then
+    print -rn -- "P"$'\0'"${gen}"$'\0'"${my_pid}"$'\0'"END"$'\0' || exit 0
+  fi
+
+  local -A ic=()
+  _zw_sl_load_icons "$icons"
+
+  local -A seg_on=()
+  local s=""
+  for s in ${(s:,:)segs_csv}; do
+    [[ -n "$s" ]] && seg_on[$s]=1
+  done
+
+  # clock_mode: 0=off, 1=seconds (1s ticks), 2=minutes (minute-boundary ticks)
+  local clock_mode=0
+  if (( ${+seg_on[time]} )) && [[ "$time_fmt" != "off" && "$style" != "minimal" ]]; then
+    if [[ "$time_fmt" == "seconds" ]]; then
+      clock_mode=1
+    else
+      clock_mode=2
+    fi
+  fi
+
+  local want_poll=0
+  if (( ${+seg_on[dir]} || ${+seg_on[git]} || ${+seg_on[worktree]} || ${+seg_on[k8s]} || ${+seg_on[lang]} )); then
+    want_poll=1
+  fi
+
+  local cur_pwd="$PWD"
+  integer last_full="${EPOCHSECONDS:-0}"
+  integer full_interval="$refresh"
+  (( full_interval < 1 )) && full_interval=1
+
+  while true; do
+    integer now_sec="${EPOCHSECONDS:-0}"
+    (( now_sec < last_full )) && last_full=$now_sec
+
+    integer next_full=$(( last_full + full_interval ))
+    integer next_clock=$next_full
+    if (( clock_mode == 1 )); then
+      next_clock=$(( now_sec + 1 ))
+    elif (( clock_mode == 2 )); then
+      next_clock=$(( now_sec + 60 - (now_sec % 60) ))
+    fi
+
+    integer target=$next_full
+    if (( clock_mode > 0 && next_clock < target )); then
+      target=$next_clock
+    fi
+    if (( ! want_poll && clock_mode > 0 )); then
+      target=$next_clock
+    fi
+
+    if (( has_zselect )); then
+      local now_real="${EPOCHREALTIME:-$now_sec}"
+      local wait_f=$(( target - now_real + 0.05 ))
+      integer cs=$(( wait_f * 100.0 ))
+      (( cs < 20 )) && cs=20
+      (( cs > 6000 )) && cs=6000
+      zselect -t "$cs" 2>/dev/null || true
+    else
+      integer wait_s=$(( target - now_sec ))
+      (( wait_s < 1 )) && wait_s=1
+      (( wait_s > 60 )) && wait_s=60
+      command sleep "$wait_s" 2>/dev/null || exit 0
+    fi
+
+    # Exit promptly if the parent interactive shell is gone.
+    kill -0 "$parent_pid" 2>/dev/null || exit 0
+
+    now_sec="${EPOCHSECONDS:-0}"
+    if (( want_poll && now_sec >= next_full )); then
+      local t0="${EPOCHREALTIME:-}"
+      local cur_ro=0
+      [[ ! -w "$cur_pwd" ]] && cur_ro=1
+
+      local g_in_repo=0 g_is_bare=0 g_in_git_dir=0 g_is_linked_wt=0
+      local g_wt_root="" g_git_dir="" g_common_dir="" g_wt_count=0
+      local g_branch="" g_oid="" g_detached=0 g_unborn=0 g_upstream="" g_gone=0
+      local g_ahead=0 g_behind=0 g_staged=0 g_modified=0 g_untracked=0 g_conflicts=0
+      local g_stash=0 g_op=""
+      local k8s_ctx="" k8s_ns=""
+      local -a lang_items=()
+
+      if (( ${+seg_on[git]} || ${+seg_on[worktree]} || ${+seg_on[dir]} || ${+seg_on[lang]} )); then
+        _zw_sl_find_git_repo
+        if (( g_in_repo && ${+seg_on[git]} )); then
+          _zw_sl_collect_git
+        fi
+      fi
+      if (( ${+seg_on[k8s]} )); then
+        _zw_sl_collect_k8s
+      fi
+      if (( ${+seg_on[lang]} )) && [[ "$style" != "minimal" ]]; then
+        _zw_sl_collect_langs
+      fi
+
+      local t1="${EPOCHREALTIME:-}"
+      if [[ -n "$t0" && -n "$t1" ]]; then
+        local dt=$(( t1 - t0 ))
+        if (( dt > 0.25 )); then
+          integer adapted=$(( dt * 10.0 + 0.5 ))
+          (( adapted > 60 )) && adapted=60
+          (( adapted < refresh )) && adapted=$refresh
+          full_interval=$adapted
+        else
+          full_interval=$refresh
+        fi
+      fi
+      last_full="${EPOCHSECONDS:-$now_sec}"
+
+      local pkt="S"$'\0'"${gen}"$'\0'"${cur_pwd}"$'\0'"${cur_ro}"$'\0'
+      pkt+="${g_in_repo}"$'\0'"${g_is_bare}"$'\0'"${g_in_git_dir}"$'\0'"${g_is_linked_wt}"$'\0'
+      pkt+="${g_wt_root}"$'\0'"${g_wt_count}"$'\0'"${g_branch}"$'\0'"${g_oid}"$'\0'
+      pkt+="${g_detached}"$'\0'"${g_unborn}"$'\0'"${g_upstream}"$'\0'"${g_gone}"$'\0'
+      pkt+="${g_ahead}"$'\0'"${g_behind}"$'\0'"${g_staged}"$'\0'"${g_modified}"$'\0'
+      pkt+="${g_untracked}"$'\0'"${g_conflicts}"$'\0'"${g_stash}"$'\0'"${g_op}"$'\0'
+      pkt+="${k8s_ctx}"$'\0'"${k8s_ns}"$'\0'"${#lang_items}"$'\0'
+      local li=""
+      for li in "${lang_items[@]}"; do
+        pkt+="${li}"$'\0'
+      done
+      pkt+="END"$'\0'
+      print -rn -- "$pkt" || exit 0
+    else
+      print -rn -- "T"$'\0'"${gen}"$'\0'"END"$'\0' || exit 0
+    fi
+  done
+}
+
+_zw_sl_async_cb() {
+  local _zw_psubst=0
+  [[ -o prompt_subst ]] && _zw_psubst=1
+  emulate -L zsh
+  setopt local_options extended_glob no_sh_word_split no_local_traps
+
+  local fd="${1:-}"
+  [[ -n "$fd" ]] || return 0
+
+  if [[ "$fd" != "${_zw_sl_async_fd:-}" ]] || (( ! ${_zw_sl_active:-0} )); then
+    zle -F "$fd" 2>/dev/null || true
+    exec {fd}<&- 2>/dev/null || true
+    return 0
+  fi
+
+  zmodload zsh/datetime 2>/dev/null || true
+  local got_update=0
+  local kind="" gen="" end_tok=""
+  while true; do
+    if ! IFS= read -r -d '' -u "$fd" kind; then
+      zle -F "$fd" 2>/dev/null || true
+      exec {fd}<&- 2>/dev/null || true
+      [[ "${_zw_sl_async_fd:-}" == "$fd" ]] && _zw_sl_async_fd=""
+      break
+    fi
+
+    case "$kind" in
+      P)
+        local cpid=""
+        IFS= read -r -d '' -u "$fd" gen || break
+        IFS= read -r -d '' -u "$fd" cpid || break
+        IFS= read -r -d '' -u "$fd" end_tok || break
+        if [[ "$end_tok" == "END" && "$gen" == "${_zw_sl_async_gen:-}" && "$cpid" == <-> ]] && (( cpid > 1 && cpid != $$ )); then
+          _zw_sl_async_pid="$cpid"
+        fi
+        ;;
+      T)
+        IFS= read -r -d '' -u "$fd" gen || break
+        IFS= read -r -d '' -u "$fd" end_tok || break
+        if [[ "$end_tok" == "END" && "$gen" == "${_zw_sl_async_gen:-}" ]]; then
+          got_update=1
+        fi
+        ;;
+      S)
+        local s_pwd="" s_ro="" s_in_repo="" s_is_bare="" s_in_git_dir="" s_is_linked=""
+        local s_wt_root="" s_wt_count="" s_branch="" s_oid="" s_detached="" s_unborn=""
+        local s_upstream="" s_gone="" s_ahead="" s_behind="" s_staged="" s_modified=""
+        local s_untracked="" s_conflicts="" s_stash="" s_op="" s_k8s_ctx="" s_k8s_ns=""
+        local s_lang_n="" li=""
+        local -a s_langs=()
+        IFS= read -r -d '' -u "$fd" gen || break
+        IFS= read -r -d '' -u "$fd" s_pwd || break
+        IFS= read -r -d '' -u "$fd" s_ro || break
+        IFS= read -r -d '' -u "$fd" s_in_repo || break
+        IFS= read -r -d '' -u "$fd" s_is_bare || break
+        IFS= read -r -d '' -u "$fd" s_in_git_dir || break
+        IFS= read -r -d '' -u "$fd" s_is_linked || break
+        IFS= read -r -d '' -u "$fd" s_wt_root || break
+        IFS= read -r -d '' -u "$fd" s_wt_count || break
+        IFS= read -r -d '' -u "$fd" s_branch || break
+        IFS= read -r -d '' -u "$fd" s_oid || break
+        IFS= read -r -d '' -u "$fd" s_detached || break
+        IFS= read -r -d '' -u "$fd" s_unborn || break
+        IFS= read -r -d '' -u "$fd" s_upstream || break
+        IFS= read -r -d '' -u "$fd" s_gone || break
+        IFS= read -r -d '' -u "$fd" s_ahead || break
+        IFS= read -r -d '' -u "$fd" s_behind || break
+        IFS= read -r -d '' -u "$fd" s_staged || break
+        IFS= read -r -d '' -u "$fd" s_modified || break
+        IFS= read -r -d '' -u "$fd" s_untracked || break
+        IFS= read -r -d '' -u "$fd" s_conflicts || break
+        IFS= read -r -d '' -u "$fd" s_stash || break
+        IFS= read -r -d '' -u "$fd" s_op || break
+        IFS= read -r -d '' -u "$fd" s_k8s_ctx || break
+        IFS= read -r -d '' -u "$fd" s_k8s_ns || break
+        IFS= read -r -d '' -u "$fd" s_lang_n || break
+        local i=0
+        if [[ "$s_lang_n" == <-> ]]; then
+          for (( i = 1; i <= s_lang_n; i++ )); do
+            IFS= read -r -d '' -u "$fd" li || break 2
+            s_langs+=("$li")
+          done
+        fi
+        IFS= read -r -d '' -u "$fd" end_tok || break
+        if [[ "$end_tok" == "END" && "$gen" == "${_zw_sl_async_gen:-}" && "$s_pwd" == "$PWD" ]]; then
+          _zw_sl_snap_ready=1
+          _zw_sl_snap_epoch="${EPOCHSECONDS:-0}"
+          _zw_sl_snap_pwd="$s_pwd"
+          _zw_sl_snap_pwd_ro="$s_ro"
+          _zw_sl_snap_g_in_repo="$s_in_repo"
+          _zw_sl_snap_g_is_bare="$s_is_bare"
+          _zw_sl_snap_g_in_git_dir="$s_in_git_dir"
+          _zw_sl_snap_g_is_linked_wt="$s_is_linked"
+          _zw_sl_snap_g_wt_root="$s_wt_root"
+          _zw_sl_snap_g_wt_count="$s_wt_count"
+          _zw_sl_snap_g_branch="$s_branch"
+          _zw_sl_snap_g_oid="$s_oid"
+          _zw_sl_snap_g_detached="$s_detached"
+          _zw_sl_snap_g_unborn="$s_unborn"
+          _zw_sl_snap_g_upstream="$s_upstream"
+          _zw_sl_snap_g_gone="$s_gone"
+          _zw_sl_snap_g_ahead="$s_ahead"
+          _zw_sl_snap_g_behind="$s_behind"
+          _zw_sl_snap_g_staged="$s_staged"
+          _zw_sl_snap_g_modified="$s_modified"
+          _zw_sl_snap_g_untracked="$s_untracked"
+          _zw_sl_snap_g_conflicts="$s_conflicts"
+          _zw_sl_snap_g_stash="$s_stash"
+          _zw_sl_snap_g_op="$s_op"
+          _zw_sl_snap_k8s_ctx="$s_k8s_ctx"
+          _zw_sl_snap_k8s_ns="$s_k8s_ns"
+          _zw_sl_snap_lang_items=("${s_langs[@]}")
+          got_update=1
+        fi
+        ;;
+      *)
+        break
+        ;;
+    esac
+
+    if zmodload zsh/zselect 2>/dev/null; then
+      zselect -t 0 -r "$fd" 2>/dev/null || break
+    else
+      break
+    fi
+  done
+
+  if (( got_update )) && _zw_sl_can_reset_prompt; then
+    if _zw-statusline async-apply "$_zw_psubst"; then
+      zle reset-prompt 2>/dev/null || true
+    fi
+  fi
+}
+
+_zw_sl_start_async() {
+  _zw_sl_stop_async
+  (( ${_zw_sl_active:-0} )) || return 0
+  (( ${_zw_sl_refresh:-0} > 0 )) || return 0
+  [[ -o interactive && -o zle ]] || return 0
+  (( $+builtins[zle] )) || return 0
+
+  zle -N _zw_sl_async_cb 2>/dev/null || return 0
+  (( _zw_sl_async_gen++ ))
+  local gen="$_zw_sl_async_gen"
+  local fd=""
+  exec {fd}< <(
+    _zw_sl_async_worker "$gen" "$_zw_sl_refresh" "$_zw_sl_style" "$_zw_sl_icons" "$_zw_sl_time" "$_zw_sl_segments" "$$"
+  ) 2>/dev/null || return 0
+  _zw_sl_async_fd="$fd"
+  _zw_sl_async_pid=""
+  if ! zle -F -w "$fd" _zw_sl_async_cb 2>/dev/null; then
+    _zw_sl_async_fd=""
+    exec {fd}<&- 2>/dev/null || true
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # Hook management & lifecycle actions
 # ---------------------------------------------------------------------------
 
@@ -2462,17 +3387,17 @@ _zw_sl_attach_winch() {
 
   _zw_sl_handle_winch() {
     emulate -L zsh
+    setopt local_options extended_glob
     local _zw_psubst="${1:-0}"
     (( ${_zw_sl_active:-0} )) || return 0
-    if [[ -n "${_zw_sl_owned_prompt:-}" && "${PROMPT:-}" != "$_zw_sl_owned_prompt" ]]; then
-      return 0
-    fi
+    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+    _zw_sl_check_prompt_ownership || return 0
     local cur_cols="${COLUMNS:-80}"
     if [[ "$cur_cols" == <-> ]] && (( cur_cols == ${_zw_sl_last_cols:-0} )); then
       return 0
     fi
-    _zw-statusline winch "$_zw_psubst"
-    if (( $+builtins[zle] )) && zle 2>/dev/null; then
+    _zw-statusline winch "$_zw_psubst" "$zw_wrap_pre" "$zw_wrap_suf"
+    if _zw_sl_can_reset_prompt; then
       zle reset-prompt 2>/dev/null || true
     fi
   }
@@ -2521,14 +3446,15 @@ _zw_sl_attach_transient() {
 
   _zw_sl_zle_line_finish() {
     emulate -L zsh
+    setopt local_options extended_glob
+    _zw_sl_stop_async
     if [[ -n "${_zw_sl_prev_line_finish:-}" ]] && (( $+functions[$_zw_sl_prev_line_finish] )); then
       "$_zw_sl_prev_line_finish" "$@"
     fi
-    if (( ${_zw_sl_active:-0} && ${_zw_sl_transient:-0} )) && [[ "${PROMPT:-}" == "${_zw_sl_owned_prompt:-}" ]]; then
-      PROMPT="${_zw_sl_transient_prompt:-❯ }"
-      RPROMPT=""
-      _zw_sl_owned_prompt="$PROMPT"
-      _zw_sl_owned_rprompt=""
+    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+    if (( ${_zw_sl_active:-0} && ${_zw_sl_transient:-0} )) && _zw_sl_check_prompt_ownership; then
+      local tcore="${_zw_sl_transient_prompt:-❯ }"
+      _zw_sl_apply_prompt "$tcore" "" "$tcore" "$zw_wrap_pre" "$zw_wrap_suf"
       zle reset-prompt 2>/dev/null || true
     fi
   }
@@ -2555,14 +3481,26 @@ _zw_sl_do_enable() {
   zmodload zsh/datetime 2>/dev/null || true
   autoload -Uz add-zsh-hook
 
+  local init_pre="" init_suf=""
   if (( ! _zw_sl_active )); then
     _zw_sl_saved_prompt="${PROMPT:-${PS1:-}}"
     _zw_sl_saved_rprompt="${RPROMPT:-${RPS1:-}}"
+    local edge_pre="" edge_mid="" edge_suf=""
+    _zw_sl_extract_edge_invisible "${PROMPT:-${PS1:-}}"
+    init_pre="$edge_pre"
+    init_suf="$edge_suf"
+  else
+    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+    if _zw_sl_check_prompt_ownership; then
+      init_pre="$zw_wrap_pre"
+      init_suf="$zw_wrap_suf"
+    fi
   fi
 
   # Define lightweight global hook shims (idempotent).
   _zw_sl_preexec() {
     emulate -L zsh
+    _zw_sl_stop_async
     zmodload zsh/datetime 2>/dev/null || true
     _zw_sl_cmd_running=1
     _zw_sl_cmd_start="${EPOCHREALTIME:-}"
@@ -2573,27 +3511,60 @@ _zw_sl_do_enable() {
     local _zw_psubst=0
     [[ -o prompt_subst ]] && _zw_psubst=1
     emulate -L zsh
-    setopt no_local_traps
+    setopt local_options extended_glob no_local_traps
     (( ${_zw_sl_active:-0} )) || return 0
+    _zw_sl_stop_async
 
-    # If the user or another script replaced PROMPT after we set it, step aside cleanly.
-    if [[ -n "${_zw_sl_owned_prompt:-}" && "${PROMPT:-}" != "$_zw_sl_owned_prompt" ]]; then
+    # If the user or another prompt framework genuinely replaced PROMPT, step aside cleanly
+    # (while tolerating terminal shell-integration %{...%} wrappers and venv/conda prefixes).
+    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+    if ! _zw_sl_check_prompt_ownership; then
       _zw_sl_active=0
       _zw_sl_detach_winch
       _zw_sl_detach_transient
+      add-zsh-hook -d preexec _zw_sl_preexec 2>/dev/null || true
+      add-zsh-hook -d precmd _zw_sl_precmd 2>/dev/null || true
+      add-zsh-hook -d chpwd _zw_sl_chpwd 2>/dev/null || true
+      add-zsh-hook -d zshexit _zw_sl_zshexit 2>/dev/null || true
       if [[ "${RPROMPT:-}" == "${_zw_sl_owned_rprompt:-}" ]]; then
         RPROMPT="$_zw_sl_saved_rprompt"
       fi
       _zw_sl_owned_prompt=""
+      _zw_sl_owned_core=""
       _zw_sl_owned_rprompt=""
+      _zw_sl_wrap_pre=""
+      _zw_sl_wrap_suf=""
       return 0
     fi
 
-    _zw-statusline precmd "$_zw_code" "$_zw_psubst"
+    _zw-statusline precmd "$_zw_code" "$_zw_psubst" "$zw_wrap_pre" "$zw_wrap_suf"
+  }
+
+  _zw_sl_chpwd() {
+    local _zw_psubst=0
+    [[ -o prompt_subst ]] && _zw_psubst=1
+    emulate -L zsh
+    setopt local_options extended_glob no_local_traps
+    (( ${_zw_sl_active:-0} )) || return 0
+    # Only refresh on chpwd when inside ZLE (e.g. fzf Alt-C widget); normal `cd` runs precmd next.
+    if _zw_sl_can_reset_prompt; then
+      local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+      if _zw_sl_check_prompt_ownership; then
+        _zw-statusline chpwd "$_zw_psubst" "$zw_wrap_pre" "$zw_wrap_suf"
+        zle reset-prompt 2>/dev/null || true
+      fi
+    fi
+  }
+
+  _zw_sl_zshexit() {
+    emulate -L zsh
+    _zw_sl_stop_async
   }
 
   add-zsh-hook preexec _zw_sl_preexec
   add-zsh-hook precmd _zw_sl_precmd
+  add-zsh-hook chpwd _zw_sl_chpwd
+  add-zsh-hook zshexit _zw_sl_zshexit
 
   _zw_sl_active=1
   _zw_sl_cmd_running=0
@@ -2612,25 +3583,31 @@ _zw_sl_do_enable() {
   local psubst="${1:-0}"
   local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
   _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" 0 "" "$psubst" 0 0 1
-  PROMPT="$out_prompt"
-  RPROMPT="$out_rprompt"
-  typeset -g _zw_sl_owned_prompt="$PROMPT"
-  typeset -g _zw_sl_owned_rprompt="$RPROMPT"
-  typeset -g _zw_sl_transient_prompt="$out_transient_prompt"
-  typeset -g _zw_sl_last_cols="${COLUMNS:-80}"
+  _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$init_pre" "$init_suf"
 }
 
 _zw_sl_do_disable() {
   _zw_sl_init_defaults
+  _zw_sl_stop_async
   autoload -Uz add-zsh-hook
   add-zsh-hook -d preexec _zw_sl_preexec 2>/dev/null || true
   add-zsh-hook -d precmd _zw_sl_precmd 2>/dev/null || true
+  add-zsh-hook -d chpwd _zw_sl_chpwd 2>/dev/null || true
+  add-zsh-hook -d zshexit _zw_sl_zshexit 2>/dev/null || true
   _zw_sl_detach_winch
   _zw_sl_detach_transient
+  if (( $+builtins[zle] )); then
+    zle -D _zw_sl_async_cb 2>/dev/null || true
+  fi
 
   if (( _zw_sl_active )); then
-    if [[ -z "${_zw_sl_owned_prompt:-}" || "${PROMPT:-}" == "$_zw_sl_owned_prompt" ]]; then
-      PROMPT="$_zw_sl_saved_prompt"
+    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+    if _zw_sl_check_prompt_ownership; then
+      if [[ -n "$zw_wrap_pre" && "$_zw_sl_saved_prompt" != "${zw_wrap_pre}"* ]]; then
+        PROMPT="${zw_wrap_pre}${_zw_sl_saved_prompt}${zw_wrap_suf}"
+      else
+        PROMPT="$_zw_sl_saved_prompt"
+      fi
     fi
     if [[ "${RPROMPT:-}" == "${_zw_sl_owned_rprompt:-}" ]]; then
       RPROMPT="$_zw_sl_saved_rprompt"
@@ -2639,8 +3616,17 @@ _zw_sl_do_disable() {
 
   _zw_sl_active=0
   _zw_sl_owned_prompt=""
+  _zw_sl_owned_core=""
   _zw_sl_owned_rprompt=""
+  _zw_sl_wrap_pre=""
+  _zw_sl_wrap_suf=""
+  _zw_sl_init_core=""
+  _zw_sl_venv_pin_core=""
+  _zw_sl_prev_venv_sig=""
+  _zw_sl_known_cores=()
+  _zw_sl_known_cores_order=()
   _zw_sl_snap_ready=0
+  _zw_sl_snap_epoch=0
   _zw_sl_last_cols=0
 }
 
@@ -2694,6 +3680,8 @@ case "$action" in
     _zw_sl_init_defaults
     local code="${1:-0}"
     local psubst="${2:-0}"
+    local wpre="${3:-}"
+    local wsuf="${4:-}"
     zmodload zsh/datetime 2>/dev/null || true
 
     if (( _zw_sl_cmd_running )); then
@@ -2715,29 +3703,68 @@ case "$action" in
 
     local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
     _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 0 1
-    PROMPT="$out_prompt"
-    RPROMPT="$out_rprompt"
-    _zw_sl_owned_prompt="$PROMPT"
-    _zw_sl_owned_rprompt="$RPROMPT"
-    _zw_sl_transient_prompt="$out_transient_prompt"
-    _zw_sl_last_cols="${COLUMNS:-80}"
+    _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$wpre" "$wsuf"
+    _zw_sl_start_async
+    return 0
+    ;;
+
+  chpwd)
+    _zw_sl_init_defaults
+    local psubst="${1:-0}"
+    local wpre="${2:-}"
+    local wsuf="${3:-}"
+    (( _zw_sl_active )) || return 0
+    local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
+    _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 0 1
+    _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$wpre" "$wsuf"
+    _zw_sl_start_async
+    return 0
+    ;;
+
+  async-apply)
+    # Re-render prompt from latest async snapshot + live time/jobs/env (zero forks).
+    # Returns 0 if PROMPT/RPROMPT changed (caller should `zle reset-prompt`), 1 if unchanged.
+    _zw_sl_init_defaults
+    local psubst="${1:-0}"
+    (( _zw_sl_active )) || return 1
+    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+    if ! _zw_sl_check_prompt_ownership; then
+      _zw_sl_stop_async
+      return 1
+    fi
+    local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
+    local use_snap=0
+    if (( _zw_sl_snap_ready )) && [[ "$_zw_sl_snap_pwd" == "$PWD" ]]; then
+      use_snap=1
+    fi
+    _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 "$use_snap" "$(( ! use_snap ))"
+    local new_full="${zw_wrap_pre}${out_prompt}${zw_wrap_suf}"
+    if [[ "$new_full" == "${PROMPT:-}" && "$out_rprompt" == "${RPROMPT:-}" ]]; then
+      return 1
+    fi
+    _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$zw_wrap_pre" "$zw_wrap_suf"
     return 0
     ;;
 
   winch)
     _zw_sl_init_defaults
     local psubst="${1:-0}"
+    local wpre="${2:-}"
+    local wsuf="${3:-}"
     (( _zw_sl_active )) || return 0
+    zmodload zsh/datetime 2>/dev/null || true
     local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
     local use_snap=0
-    (( _zw_sl_snap_ready )) && use_snap=1
+    integer max_age="${_zw_sl_refresh:-5}"
+    (( max_age < 5 )) && max_age=5
+    if (( _zw_sl_snap_ready )) && [[ "$_zw_sl_snap_pwd" == "$PWD" ]]; then
+      integer age=$(( ${EPOCHSECONDS:-0} - ${_zw_sl_snap_epoch:-0} ))
+      if (( age >= 0 && age < max_age )); then
+        use_snap=1
+      fi
+    fi
     _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 "$use_snap" "$(( ! use_snap ))"
-    PROMPT="$out_prompt"
-    RPROMPT="$out_rprompt"
-    _zw_sl_owned_prompt="$PROMPT"
-    _zw_sl_owned_rprompt="$RPROMPT"
-    _zw_sl_transient_prompt="$out_transient_prompt"
-    _zw_sl_last_cols="${COLUMNS:-80}"
+    _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$wpre" "$wsuf"
     return 0
     ;;
 
@@ -2751,14 +3778,12 @@ case "$action" in
       else
         _zw_sl_detach_transient
       fi
+      (( _zw_sl_refresh == 0 )) && _zw_sl_stop_async
+      local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+      _zw_sl_check_prompt_ownership || { zw_wrap_pre=""; zw_wrap_suf=""; }
       local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
       _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 0 1
-      PROMPT="$out_prompt"
-      RPROMPT="$out_rprompt"
-      _zw_sl_owned_prompt="$PROMPT"
-      _zw_sl_owned_rprompt="$RPROMPT"
-      _zw_sl_transient_prompt="$out_transient_prompt"
-      _zw_sl_last_cols="${COLUMNS:-80}"
+      _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$zw_wrap_pre" "$zw_wrap_suf"
     fi
     return 0
     ;;
@@ -2918,6 +3943,14 @@ case "$action" in
             ;;
         esac
         ;;
+      refresh)
+        local REPLY=""
+        if ! _zw_sl_normalize_refresh "$val"; then
+          print -u2 -- "work-statusline: invalid refresh interval '$val' (expected: off, 0, or integer 1..3600)"
+          return 2
+        fi
+        _zw_sl_refresh="$REPLY"
+        ;;
       *)
         print -u2 -- "work-statusline: unknown option '$key'"
         return 2
@@ -2938,6 +3971,7 @@ case "$action" in
     _zw_sl_time="24h"
     _zw_sl_threshold="2"
     _zw_sl_transient="0"
+    _zw_sl_refresh="5"
     if (( save_flag )); then
       _zw_sl_config_file
       [[ -e "$REPLY" ]] && command rm -f "$REPLY"
@@ -2970,6 +4004,8 @@ case "$action" in
     (( _zw_sl_active )) && state_str="active"
     local trans_str="off"
     (( _zw_sl_transient )) && trans_str="on"
+    local refresh_str="off"
+    (( _zw_sl_refresh > 0 )) && refresh_str="${_zw_sl_refresh}s"
     local cfg_state="(not saved)"
     [[ -r "$cfg" ]] && cfg_state="(saved)"
 
@@ -2980,6 +4016,7 @@ case "$action" in
     print -r -- "Time:       ${_zw_sl_time}"
     print -r -- "Threshold:  ${_zw_sl_threshold}s"
     print -r -- "Transient:  ${trans_str}"
+    print -r -- "Refresh:    ${refresh_str}"
     print -r -- "Segments:   ${_zw_sl_segments}"
     print -r -- "Config:     ${cfg} ${cfg_state}"
     return 0

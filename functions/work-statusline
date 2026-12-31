@@ -13,6 +13,7 @@ local opt_segments=""
 local opt_time=""
 local opt_threshold=""
 local opt_transient=""
+local opt_refresh=""
 local opt_cols=""
 local opt_exit="0"
 local opt_duration=""
@@ -50,6 +51,8 @@ Options:
   --threshold <sec>   Minimum command duration in seconds to display (default: 2)
   --transient         Collapse previous prompts to a single symbol on Enter
   --no-transient      Keep full statusline on previous prompts (default)
+  --refresh <sec|off> Live background refresh interval in seconds while idle (default: 5, off/0 disables)
+  --no-refresh        Disable live background refresh while idle (same as --refresh off)
   --save              Persist settings to ${XDG_CONFIG_HOME:-~/.config}/zsh-work/statusline.conf
   --columns <n>       Terminal width override for render/preview
   --exit <code>       Simulated exit code for render
@@ -71,12 +74,14 @@ Environment variables:
   ZSH_WORK_STATUSLINE_TIME       24h | 12h | seconds | off
   ZSH_WORK_STATUSLINE_THRESHOLD  Duration threshold in seconds
   ZSH_WORK_STATUSLINE_TRANSIENT  0 | 1
+  ZSH_WORK_STATUSLINE_REFRESH    Live idle refresh interval in seconds (default: 5, or off/0)
 
 Examples:
   work-statusline preview
   work-statusline on --style pill --theme tokyo --save
   work-statusline set --segments -time,-k8s --save
   work-statusline set --icons nerd --transient --save
+  work-statusline set --refresh 3 --save
   work-statusline off
 EOF
       return 0
@@ -177,6 +182,24 @@ EOF
     --no-transient)
       opt_transient="0"; has_setting_opts=1; shift
       ;;
+    --refresh)
+      if (( $# < 2 )) || [[ -z "$2" ]]; then
+        print -u2 -- "work-statusline: --refresh requires a value (off, 0, or integer 1..3600)"
+        return 2
+      fi
+      opt_refresh="$2"; has_setting_opts=1; shift 2
+      ;;
+    --refresh=*)
+      opt_refresh="${1#--refresh=}"
+      if [[ -z "$opt_refresh" ]]; then
+        print -u2 -- "work-statusline: --refresh requires a value (off, 0, or integer 1..3600)"
+        return 2
+      fi
+      has_setting_opts=1; shift
+      ;;
+    --no-refresh)
+      opt_refresh="0"; has_setting_opts=1; shift
+      ;;
     --save)
       opt_save=1; shift
       ;;
@@ -273,6 +296,7 @@ case "$cmd" in
     [[ -n "$opt_time" ]]      && { _zw-statusline set-option time "$opt_time" || return $?; }
     [[ -n "$opt_threshold" ]] && { _zw-statusline set-option threshold "$opt_threshold" || return $?; }
     [[ -n "$opt_transient" ]] && { _zw-statusline set-option transient "$opt_transient" || return $?; }
+    [[ -n "$opt_refresh" ]]   && { _zw-statusline set-option refresh "$opt_refresh" || return $?; }
     _zw-statusline enable "$_zw_caller_psubst" || return $?
     if (( opt_save )); then
       _zw-statusline save-config || return $?
@@ -307,6 +331,7 @@ case "$cmd" in
     [[ -n "$opt_time" ]]      && { _zw-statusline set-option time "$opt_time" || return $?; }
     [[ -n "$opt_threshold" ]] && { _zw-statusline set-option threshold "$opt_threshold" || return $?; }
     [[ -n "$opt_transient" ]] && { _zw-statusline set-option transient "$opt_transient" || return $?; }
+    [[ -n "$opt_refresh" ]]   && { _zw-statusline set-option refresh "$opt_refresh" || return $?; }
     _zw-statusline refresh "$_zw_caller_psubst" || return $?
     if (( opt_save )); then
       _zw-statusline save-config || return $?

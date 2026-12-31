@@ -55,8 +55,9 @@ A fast, zero-dependency, pure-zsh terminal statusline designed for engineering w
 
 Key features:
 
-- **Fast & non-blocking**: zero forks outside git repos (~1 ms), single `git --no-optional-locks status --porcelain=v2 --branch` inside repos, mtime-cached pure-zsh kubeconfig parsing, and cached toolchain version detection (skipping slow shims).
-- **Worktree-aware**: shows linked worktree badges & active worktree counts (`◇ wt·3`), bare repository status (`◇ bare · 2 wt`), staged/modified/untracked/conflict counts, stash count, ahead/behind, gone upstream, and in-progress git operations (`REBASE`, `MERGE`, `CHERRY-PICK`, `REVERT`, `BISECT`).
+- **Live & non-blocking**: zero forks outside git repos (~1 ms), single `git --no-optional-locks status --porcelain=v2 --branch --show-stash` inside repos, `mtime+size+inode`-cached multi-file pure-zsh kubeconfig parsing, cached toolchain version detection (skipping slow shims), and an automatic non-blocking background watcher (`zle -F` + `zselect`) that keeps the clock, git status, worktree counts, k8s context, and background jobs current even while the prompt sits idle (without touching `TMOUT` or blocking keystrokes, with adaptive backoff in huge repos).
+- **Shell-integration & venv friendly**: preserves terminal shell-integration markers (`%{...%}` / OSC 133/633 from Ghostty, VS Code, Kitty, iTerm2, WezTerm, etc.) and survives Python `venv`/Conda `activate` and `deactivate` without freezing or losing prompt updates, while still stepping aside cleanly if you replace `PROMPT` with a custom prompt or framework.
+- **Worktree-aware**: shows linked worktree badges & active worktree counts (`◇ wt·3`, ignoring deleted/prunable entries), bare repository status (`◇ bare · 2 wt`), staged/modified/untracked/conflict counts, stash count, ahead/behind, gone upstream, and in-progress git operations (`REBASE`, `MERGE`, `CHERRY-PICK`, `REVERT`, `BISECT`).
 - **Work context & prod safety**: surfaces SSH `user@host`, root/container badges, exit code + signal name (`✗ 130 INT`), command duration (`>= 2s`), background jobs, Python venv/conda, AWS profile, Kubernetes context/namespace, GCP project, and Node/Go/Rust/Terraform toolchains — highlighting `prod`/`prd`/`production`/`live` environments in bold red.
 - **Responsive & portable**: auto-fits to `$COLUMNS` down to ultra-narrow panes and reflows live on terminal zoom/resize (`TRAPWINCH`, chaining any pre-existing handler) using display-width-aware truncation and progressive left/right compaction, supports TrueColor, 256-color, 16-color, and `NO_COLOR`, and works cleanly without Nerd Fonts (`unicode` default, plus `nerd` and `ascii`).
 
@@ -84,12 +85,13 @@ Options:
 - `--time <fmt>` — `24h` (default), `12h`, `seconds`, `off`
 - `--threshold <sec>` — minimum command duration in seconds to display (default: `2`)
 - `--transient` / `--no-transient` — collapse previous prompts to a single `❯` on Enter
+- `--refresh <sec|off>` / `--no-refresh` — live background refresh interval in seconds while idle at the prompt (default: `5`; `off`/`0` disables)
 - `--save` — persist settings across future shells
 
 Environment variables (optional overrides in `~/.zshrc`):
 
 - `ZSH_WORK_STATUSLINE` — `auto` (default: activate only on stock prompts), `1`/`on` (always activate), or `0`/`off` (disable auto-activation)
-- `ZSH_WORK_STATUSLINE_STYLE`, `ZSH_WORK_STATUSLINE_THEME`, `ZSH_WORK_STATUSLINE_ICONS`, `ZSH_WORK_STATUSLINE_SEGMENTS`, `ZSH_WORK_STATUSLINE_TIME`, `ZSH_WORK_STATUSLINE_THRESHOLD`, `ZSH_WORK_STATUSLINE_TRANSIENT`
+- `ZSH_WORK_STATUSLINE_STYLE`, `ZSH_WORK_STATUSLINE_THEME`, `ZSH_WORK_STATUSLINE_ICONS`, `ZSH_WORK_STATUSLINE_SEGMENTS`, `ZSH_WORK_STATUSLINE_TIME`, `ZSH_WORK_STATUSLINE_THRESHOLD`, `ZSH_WORK_STATUSLINE_TRANSIENT`, `ZSH_WORK_STATUSLINE_REFRESH`
 
 Examples:
 
