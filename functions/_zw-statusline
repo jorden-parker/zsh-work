@@ -16,8 +16,8 @@ local action="${1:-}"
 # ---------------------------------------------------------------------------
 
 # Define helper functions once (or on version upgrade) to keep every precmd fast.
-if (( ${_zw_sl_helpers_ver:-0} != 3 || ! $+functions[_zw_sl_config_file] )); then
-typeset -g _zw_sl_helpers_ver=3
+if (( ${_zw_sl_helpers_ver:-0} != 4 || ! $+functions[_zw_sl_config_file] )); then
+typeset -g _zw_sl_helpers_ver=4
 
 _zw_sl_config_file() {
   local base="${XDG_CONFIG_HOME:-$HOME/.config}"
@@ -193,6 +193,7 @@ _zw_sl_init_defaults() {
   typeset -g _zw_sl_async_fd=""
   typeset -g _zw_sl_async_pid=""
   typeset -g _zw_sl_async_gen=0
+  typeset -g _zw_sl_async_sig=""
   typeset -g _zw_sl_git_has_show_stash=1
   typeset -g _zw_sl_snap_ready=0
   typeset -g _zw_sl_snap_epoch=0
@@ -720,9 +721,9 @@ _zw_sl_apply_prompt() {
   local rendered_cols="${10:-${COLUMNS:-80}}"
 
   local REPLY=""
-  if [[ -n "$wpre" ]]; then _zw_sl_dedupe_invisible "$wpre"; wpre="$REPLY"; fi
-  if [[ -n "$wsuf" ]]; then _zw_sl_dedupe_invisible "$wsuf"; wsuf="$REPLY"; fi
-  if [[ -n "$wnl" ]]; then _zw_sl_dedupe_invisible "$wnl"; wnl="$REPLY"; fi
+  if [[ -n "$wpre" && "$wpre" != "${_zw_sl_wrap_pre:-}" ]]; then _zw_sl_dedupe_invisible "$wpre"; wpre="$REPLY"; fi
+  if [[ -n "$wsuf" && "$wsuf" != "${_zw_sl_wrap_suf:-}" ]]; then _zw_sl_dedupe_invisible "$wsuf"; wsuf="$REPLY"; fi
+  if [[ -n "$wnl" && "$wnl" != "${_zw_sl_wrap_nl:-}" ]]; then _zw_sl_dedupe_invisible "$wnl"; wnl="$REPLY"; fi
 
   local wrapped_core="$core"
   if [[ -n "$wnl" && "$core" == *$'\n'* ]]; then
@@ -2404,7 +2405,6 @@ _zw_sl_build_prompt() {
   if (( use_snap && _zw_sl_snap_ready )); then
     cur_pwd="$_zw_sl_snap_pwd"
     cur_ro="$_zw_sl_snap_pwd_ro"
-    [[ ! -w "$cur_pwd" ]] && cur_ro=1 || cur_ro=0
     g_in_repo="$_zw_sl_snap_g_in_repo"
     g_is_bare="$_zw_sl_snap_g_is_bare"
     g_in_git_dir="$_zw_sl_snap_g_in_git_dir"
@@ -2435,14 +2435,13 @@ _zw_sl_build_prompt() {
       job_count=${#jobstates}
     fi
     if (( ${+seg_on[time]} )) && [[ "$_zw_sl_time" != "off" && "$style" != "minimal" ]]; then
-      zmodload zsh/datetime 2>/dev/null || true
+      (( ! $+EPOCHSECONDS )) && zmodload zsh/datetime 2>/dev/null || true
       case "$_zw_sl_time" in
         12h)     strftime -s time_str '%I:%M%p' "$EPOCHSECONDS" 2>/dev/null || time_str="" ;;
         seconds) strftime -s time_str '%H:%M:%S' "$EPOCHSECONDS" 2>/dev/null || time_str="" ;;
         *)       strftime -s time_str '%H:%M' "$EPOCHSECONDS" 2>/dev/null || time_str="" ;;
       esac
     fi
-    _zw_sl_snap_pwd_ro="$cur_ro"
     _zw_sl_snap_jobs="$job_count"
     _zw_sl_snap_time="$time_str"
   else
@@ -3201,6 +3200,7 @@ _zw_sl_stop_async() {
   local pid="${_zw_sl_async_pid:-}"
   _zw_sl_async_fd=""
   _zw_sl_async_pid=""
+  _zw_sl_async_sig=""
 
   if [[ -n "$fd" ]]; then
     if [[ -z "$pid" ]] && zmodload zsh/zselect 2>/dev/null && zselect -t 0 -r "$fd" 2>/dev/null; then
@@ -3241,8 +3241,10 @@ _zw_sl_async_worker() {
 
   emulate -L zsh
   setopt local_options extended_glob pipe_fail no_sh_word_split
+  exec 2>/dev/null
   local LC_NUMERIC=C
-  trap 'exit 0' TERM HUP INT PIPE
+  trap 'exit 0' TERM HUP INT
+  trap - PIPE
 
   zmodload zsh/datetime 2>/dev/null || true
   local has_zselect=0
@@ -3515,17 +3517,22 @@ _zw_sl_async_cb() {
   if (( got_update )) && _zw_sl_can_reset_prompt; then
     if _zw-statusline async-apply "$_zw_psubst"; then
       zle reset-prompt 2>/dev/null || true
-      zle -R 2>/dev/null || true
     fi
   fi
 }
 
 _zw_sl_start_async() {
+  (( ${_zw_sl_active:-0} )) || { _zw_sl_stop_async; return 0; }
+  (( ${_zw_sl_refresh:-0} > 0 )) || { _zw_sl_stop_async; return 0; }
+  [[ -o interactive && -o zle ]] || { _zw_sl_stop_async; return 0; }
+  (( $+builtins[zle] )) || { _zw_sl_stop_async; return 0; }
+
+  local want_sig="${PWD}|${_zw_sl_refresh}|${_zw_sl_style}|${_zw_sl_icons}|${_zw_sl_time}|${_zw_sl_segments}"
+  if [[ -n "${_zw_sl_async_fd:-}" && "${_zw_sl_async_sig:-}" == "$want_sig" ]]; then
+    return 0
+  fi
+
   _zw_sl_stop_async
-  (( ${_zw_sl_active:-0} )) || return 0
-  (( ${_zw_sl_refresh:-0} > 0 )) || return 0
-  [[ -o interactive && -o zle ]] || return 0
-  (( $+builtins[zle] )) || return 0
 
   zle -N _zw_sl_async_cb 2>/dev/null || return 0
   (( _zw_sl_async_gen++ ))
@@ -3536,10 +3543,33 @@ _zw_sl_start_async() {
   ) 2>/dev/null || return 0
   _zw_sl_async_fd="$fd"
   _zw_sl_async_pid=""
+  _zw_sl_async_sig="$want_sig"
   if ! zle -F -w "$fd" _zw_sl_async_cb 2>/dev/null; then
     _zw_sl_async_fd=""
+    _zw_sl_async_sig=""
     exec {fd}<&- 2>/dev/null || true
   fi
+}
+
+_zw_sl_winch_rebuild() {
+  # Fast direct resize rebuild (skips autoload/case dispatch on every SIGWINCH frame).
+  local psubst="${1:-0}"
+  local wpre="${2:-}"
+  local wsuf="${3:-}"
+  local wnl="${4:-}"
+  local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
+  local out_has_nl=0 out_l1_w=0 out_l2_w=2
+  local use_snap=0
+  if (( _zw_sl_snap_ready )) && [[ "$_zw_sl_snap_pwd" == "$PWD" ]]; then
+    (( ! $+EPOCHSECONDS )) && zmodload zsh/datetime 2>/dev/null || true
+    integer age=$(( ${EPOCHSECONDS:-0} - ${_zw_sl_snap_epoch:-0} ))
+    if (( _zw_sl_refresh > 0 || (age >= 0 && age < 60) )); then
+      use_snap=1
+    fi
+  fi
+  local build_cols="${COLUMNS:-80}"
+  _zw_sl_build_prompt "" "" "" "$build_cols" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 "$use_snap" "$(( ! use_snap ))"
+  _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$wpre" "$wsuf" "$wnl" "$out_has_nl" "$out_l1_w" "$out_l2_w" "$build_cols"
 }
 
 # ---------------------------------------------------------------------------
@@ -3665,7 +3695,7 @@ _zw_sl_attach_winch() {
       fi
     fi
 
-    _zw-statusline winch "$_zw_psubst" "$zw_wrap_pre" "$zw_wrap_suf" "$zw_wrap_nl"
+    _zw_sl_winch_rebuild "$_zw_psubst" "$zw_wrap_pre" "$zw_wrap_suf" "$zw_wrap_nl"
     if _zw_sl_can_reset_prompt; then
       if _zw_sl_should_compensate_reflow "$zw_wrap_pre" && [[ -n "${TTY:-}" && -w "${TTY:-}" ]]; then
         if (( extra > 0 )); then
@@ -3682,7 +3712,6 @@ _zw_sl_attach_winch() {
       fi
       _zw_sl_needs_redraw=0
       zle reset-prompt 2>/dev/null || true
-      zle -R 2>/dev/null || true
     else
       _zw_sl_needs_redraw=1
     fi
@@ -3735,10 +3764,9 @@ _zw_sl_attach_line_init() {
     if (( ${_zw_sl_active:-0} )) && { (( ${_zw_sl_needs_redraw:-0} )) || [[ "${COLUMNS:-80}" != "${_zw_sl_last_cols:-0}" ]]; }; then
       local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf="" zw_wrap_nl=""
       if _zw_sl_check_prompt_ownership; then
-        _zw-statusline winch "$_zw_psubst" "$zw_wrap_pre" "$zw_wrap_suf" "$zw_wrap_nl"
+        _zw_sl_winch_rebuild "$_zw_psubst" "$zw_wrap_pre" "$zw_wrap_suf" "$zw_wrap_nl"
         _zw_sl_needs_redraw=0
         zle reset-prompt 2>/dev/null || true
-        zle -R 2>/dev/null || true
       fi
     fi
   }
@@ -3848,12 +3876,15 @@ _zw_sl_do_enable() {
     emulate -L zsh
     setopt local_options extended_glob no_local_traps
     (( ${_zw_sl_active:-0} )) || return 0
-    _zw_sl_stop_async
+    if (( _zw_sl_cmd_running )); then
+      _zw_sl_stop_async
+    fi
 
     # If the user or another prompt framework genuinely replaced PROMPT, step aside cleanly
     # (while tolerating terminal shell-integration %{...%} wrappers and venv/conda prefixes).
     local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf="" zw_wrap_nl=""
     if ! _zw_sl_check_prompt_ownership; then
+      _zw_sl_stop_async
       _zw_sl_active=0
       _zw_sl_detach_winch
       _zw_sl_detach_line_init

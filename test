@@ -2203,7 +2203,7 @@ PY
         print -r -- \"RESTORED=\$([[ \${functions[TRAPWINCH]:-} == *_USER_W* ]] && echo 1 || echo 0)\"
       "
   )
-  assert_contains "$hot_reload_out" "ACTIVE=1 PREV_W=1 VER=3" "re-sourcing init.zsh hot-reloads statusline cleanly without losing user TRAPWINCH chain"
+  assert_contains "$hot_reload_out" "ACTIVE=1 PREV_W=1 VER=4" "re-sourcing init.zsh hot-reloads statusline cleanly without losing user TRAPWINCH chain"
   assert_contains "$hot_reload_out" "RESTORED=1" "work-statusline off still restores original user TRAPWINCH after hot-reload"
 
   # Re-chaining TRAPWINCH when a later plugin overwrites TRAPWINCH after init.zsh
