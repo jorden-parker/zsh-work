@@ -1611,6 +1611,7 @@ RPROMPT=""
 export NO_COLOR=1
 export XDG_CONFIG_HOME="$TMP_SL/xdg"
 export ZSH_WORK_STATUSLINE_ICONS=ascii
+export ZSH_WORK_STATUSLINE_REFRESH=off
 setopt no_beep
 source "$REPO_DIR/init.zsh"
 cd "$WORK_WT"
@@ -2168,6 +2169,190 @@ PY
     assert_contains "$live_async_out" "ASYNC_JOBS=0" "live idle refresh worker does not pollute jobstates"
     assert_contains "$live_async_out" "ASYNC_TIME_LIVE=1" "live idle refresh renders live HH:MM:SS clock"
     assert_contains "$live_async_out" "LEFTOVER_PROCS=0" "live idle refresh leaves zero orphan processes on shell exit"
+  fi
+
+  # 6k. Responsive critical-alert retention, Ghostty OSC 133 non-stacking, hot-reload, and live tmux reflow
+  crit_narrow_out=$(
+    cd "$sl_work/widget-main"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" AWS_PROFILE="prod-admin" \
+      env -u SSH_CONNECTION -u SSH_TTY -u SSH_CLIENT \
+      zsh -fc "
+        source '$repo_dir/init.zsh'
+        o65=\$(work-statusline render --style sleek --columns 65 --exit 1 --duration 3.2 --demo)
+        o45=\$(work-statusline render --style sleek --columns 45 --exit 1 --duration 3.2 --demo)
+        l65=\"\${o65%%\$'\\n'*}\"
+        l45=\"\${o45%%\$'\\n'*}\"
+        print -r -- \"W65=\${(m)#l65} HAS_PROD=\$([[ \$l65 == *aws:prod-admin* ]] && echo 1 || echo 0) HAS_ERR65=\$([[ \$l65 == *'✗ 1'* ]] && echo 1 || echo 0)\"
+        print -r -- \"W45=\${(m)#l45} HAS_ERR45=\$([[ \$l45 == *'✗ 1'* ]] && echo 1 || echo 0)\"
+      "
+  )
+  assert_contains "$crit_narrow_out" "W65=64 HAS_PROD=1 HAS_ERR65=1" "responsive sleek tightens left spacing to preserve prod and error badges at 65 cols"
+  assert_contains "$crit_narrow_out" "W45=44 HAS_ERR45=1" "responsive sleek preserves non-zero exit badge at 45 cols"
+
+  # Hot-reloading init.zsh in an active shell reloads helpers cleanly without duplicating TRAPWINCH
+  hot_reload_out=$(
+    cd "$sl_work/widget-main"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" \
+      zsh -fi -c "
+        TRAPWINCH() { _USER_W=1; }
+        source '$repo_dir/init.zsh'
+        work-statusline on --refresh off
+        source '$repo_dir/init.zsh'
+        print -r -- \"ACTIVE=\$_zw_sl_active PREV_W=\$_zw_sl_has_prev_winch VER=\$_zw_sl_helpers_ver\"
+        work-statusline off
+        print -r -- \"RESTORED=\$([[ \${functions[TRAPWINCH]:-} == *_USER_W* ]] && echo 1 || echo 0)\"
+      "
+  )
+  assert_contains "$hot_reload_out" "ACTIVE=1 PREV_W=1 VER=3" "re-sourcing init.zsh hot-reloads statusline cleanly without losing user TRAPWINCH chain"
+  assert_contains "$hot_reload_out" "RESTORED=1" "work-statusline off still restores original user TRAPWINCH after hot-reload"
+
+  # Re-chaining TRAPWINCH when a later plugin overwrites TRAPWINCH after init.zsh
+  winch_recover_out=$(
+    cd "$sl_work/widget-main"
+    NO_COLOR=1 XDG_CONFIG_HOME="$sl_xdg" HOME="$sl_home" \
+      zsh -fi -c "
+        source '$repo_dir/init.zsh'
+        work-statusline on --refresh off
+        TRAPWINCH() { _PLUGIN_W=1; }
+        _zw_sl_precmd
+        print -r -- \"RECHAINED=\$([[ \${functions[TRAPWINCH]:-} == *_zw_sl_handle_winch* ]] && echo 1 || echo 0) PREV_PLUGIN=\$([[ \${functions[_zw_sl_prev_winch]:-} == *_PLUGIN_W* ]] && echo 1 || echo 0)\"
+      "
+  )
+  assert_contains "$winch_recover_out" "RECHAINED=1 PREV_PLUGIN=1" "precmd automatically re-chains TRAPWINCH if a later plugin overwrote it"
+
+  # Real tmux reflow tests (zero ghost/duplicated wrapped statuslines across all 4 styles, splits, zoom, and typed buffer)
+  if command -v tmux >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    tmux_reflow_out=$(
+      REPO_DIR="$repo_dir" SL_XDG="$sl_xdg" SL_HOME="$sl_home" LIVE_WT="$live_wt" python3 - <<'PY'
+import subprocess, time, os
+
+sock = f"zw_test_{os.getpid()}"
+env = os.environ.copy()
+env["XDG_CONFIG_HOME"] = env["SL_XDG"]
+env["HOME"] = env["SL_HOME"]
+env["TERM"] = "xterm-256color"
+for k in ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT", "TMUX", "TMUX_PANE"):
+    env.pop(k, None)
+
+def tm(*args):
+    return subprocess.run(["tmux", "-L", sock, "-f", "/dev/null", *args], capture_output=True, text=True, env=env)
+
+def cap(pane, scroll=False):
+    args = ["capture-pane", "-t", pane, "-p"]
+    if scroll:
+        args = ["capture-pane", "-t", pane, "-S", "-30", "-p"]
+    lines = [l.rstrip() for l in tm(*args).stdout.splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+try:
+    r = tm("new-session", "-d", "-x", "120", "-y", "24", "-s", "t", "zsh -f -i")
+    assert r.returncode == 0, r.stderr
+    time.sleep(0.3)
+
+    for style in ("sleek", "pill", "compact", "minimal"):
+        tm("new-window", "-t", "t", "-n", style, "zsh -f -i")
+        time.sleep(0.25)
+        pane = f"t:{style}.0"
+        tm("send-keys", "-t", pane, f"cd '{env['LIVE_WT']}' && source '{env['REPO_DIR']}/init.zsh' && work-statusline on --style {style} --refresh off && clear && seq 1 8", "Enter")
+        time.sleep(0.55)
+        for w in (100, 80, 60, 40, 25):
+            tm("resize-window", "-t", f"t:{style}", "-x", str(w), "-y", "24")
+            time.sleep(0.15)
+        tm("resize-window", "-t", f"t:{style}", "-x", "120", "-y", "24")
+        time.sleep(0.25)
+        lines = cap(pane, scroll=True)
+        idx8 = [i for i, l in enumerate(lines) if l == "8"]
+        after8 = lines[idx8[-1] + 1:] if idx8 else []
+        expected_rows = 1 if style == "compact" else 2
+        ok = 1 if (idx8 and len(after8) == expected_rows) else 0
+        print(f"TMUX_{style.upper()}_CLEAN={ok}")
+
+    # Pane split, unfocused resize, zoom/unzoom, typed buffer with cursor in middle, and live async refresh
+    tm("new-window", "-t", "t", "-n", "split", "zsh -f -i")
+    time.sleep(0.25)
+    pane = "t:split.0"
+    tm("send-keys", "-t", pane, f"cd '{env['LIVE_WT']}' && source '{env['REPO_DIR']}/init.zsh' && work-statusline on --style sleek --refresh 1 && clear && seq 1 10", "Enter")
+    time.sleep(0.55)
+    tm("send-keys", "-t", pane, "git status --short")
+    for _ in range(7):
+        tm("send-keys", "-t", pane, "Left")
+    time.sleep(0.15)
+    tm("split-window", "-t", pane, "-h")
+    time.sleep(0.35)
+    for _ in range(4):
+        tm("resize-pane", "-t", pane, "-L", "6")
+        time.sleep(0.12)
+    tm("resize-pane", "-t", pane, "-Z")
+    time.sleep(0.3)
+    tm("resize-pane", "-t", pane, "-Z")
+    time.sleep(0.3)
+    tm("kill-pane", "-t", "t:split.1")
+    time.sleep(0.35)
+    lines = cap(pane, scroll=False)
+    idx10 = [i for i, l in enumerate(lines) if l == "10"]
+    after10 = lines[idx10[-1] + 1:] if idx10 else []
+    split_ok = 1 if (idx10 and len(after10) == 2 and "git status --short" in after10[1]) else 0
+    print(f"TMUX_SPLIT_ZOOM_BUF_CLEAN={split_ok}")
+
+    # Ghostty-style OSC 133;A;cl=line + 133;P;k=s + 133;B preservation and non-stacking across resizes
+    tm("new-window", "-t", "t", "-n", "osc", "zsh -f -i")
+    time.sleep(0.25)
+    pane = "t:osc.0"
+    tm("send-keys", "-t", pane, f"cd '{env['LIVE_WT']}' && source '{env['REPO_DIR']}/init.zsh' && work-statusline on --style sleek --refresh off", "Enter")
+    time.sleep(0.5)
+    # Wrap PROMPT with Ghostty's exact 133;A;cl=line, 133;P;k=s, and 133;B markers right before resizing
+    tm("send-keys", "-t", pane,
+       "PROMPT=$'%{\\e]133;A;cl=line\\a%}'\"${PROMPT%%$'\\n'*}\"$'\\n'$'%{\\e]133;P;k=s\\a%}'\"${PROMPT#*$'\\n'}\"$'%{\\e]133;B\\a%}'", "Enter")
+    time.sleep(0.4)
+    for w in (80, 45, 120):
+        tm("resize-window", "-t", "t:osc", "-x", str(w), "-y", "24")
+        time.sleep(0.2)
+    tm("send-keys", "-t", pane,
+       'print -r -- "OSC_NL_KEPT=$([[ $PROMPT == *133\\;P\\;k=s* && $PROMPT != *\\$\x27\\\\n\x27* ]] && echo 1 || echo 0) OSC_PRE_LEN=${#_zw_sl_wrap_pre}"', "Enter")
+    time.sleep(0.4)
+    osc_lines = "\n".join(cap(pane, scroll=False))
+    for line in osc_lines.splitlines():
+        if "OSC_NL_KEPT=" in line and not line.strip().startswith(("╰", "print")):
+            print(line.strip())
+
+    # Foreground dev-server script + rapid X+Y zoom in/out + Ctrl-C + zoom back out
+    tm("new-window", "-t", "t", "-n", "dev", "zsh -f -i")
+    time.sleep(0.25)
+    pane = "t:dev.0"
+    tm("send-keys", "-t", pane, f"cd '{env['LIVE_WT']}' && source '{env['REPO_DIR']}/init.zsh' && work-statusline on --style sleek --refresh 5 && clear && seq 1 12", "Enter")
+    time.sleep(0.55)
+    tm("send-keys", "-t", pane, "python3 -c 'import time, sys; print(\"DEV_READY\", flush=True); time.sleep(30)'", "Enter")
+    time.sleep(0.4)
+    for w, h in ((90, 22), (60, 16), (45, 14)):
+        tm("resize-window", "-t", "t:dev", "-x", str(w), "-y", str(h))
+        time.sleep(0.08)
+    tm("send-keys", "-t", pane, "C-c")
+    time.sleep(0.5)
+    lines_narrow = cap(pane, scroll=False)
+    narrow_top = [l for l in lines_narrow if l.startswith("╭─")]
+    narrow_ok = 1 if (narrow_top and len(narrow_top[-1]) <= 45) else 0
+    for w, h in ((80, 20), (120, 24)):
+        tm("resize-window", "-t", "t:dev", "-x", str(w), "-y", str(h))
+        time.sleep(0.1)
+    time.sleep(0.3)
+    lines_wide = cap(pane, scroll=False)
+    wide_top = [l for l in lines_wide if l.startswith("╭─")]
+    wide_ok = 1 if (wide_top and len(wide_top[-1]) >= 100 and len(wide_top[-1]) <= 120) else 0
+    print(f"TMUX_DEV_ZOOM_CLEAN={1 if (narrow_ok and wide_ok) else 0}")
+finally:
+    tm("kill-server")
+PY
+    )
+    assert_contains "$tmux_reflow_out" "TMUX_SLEEK_CLEAN=1" "tmux resize reflow leaves zero ghost lines in sleek style"
+    assert_contains "$tmux_reflow_out" "TMUX_PILL_CLEAN=1" "tmux resize reflow leaves zero ghost lines in pill style"
+    assert_contains "$tmux_reflow_out" "TMUX_COMPACT_CLEAN=1" "tmux resize reflow leaves zero ghost lines in compact style"
+    assert_contains "$tmux_reflow_out" "TMUX_MINIMAL_CLEAN=1" "tmux resize reflow leaves zero ghost lines in minimal style"
+    assert_contains "$tmux_reflow_out" "TMUX_SPLIT_ZOOM_BUF_CLEAN=1" "tmux pane split, unfocused resize, zoom/unzoom preserve prompt and typed buffer cleanly"
+    assert_contains "$tmux_reflow_out" "OSC_NL_KEPT=1" "Ghostty OSC 133;P;k=s continuation mark stays intact with valid newline across resizes"
+    assert_contains "$tmux_reflow_out" "OSC_PRE_LEN=20" "Ghostty OSC 133;A wrapper does not stack duplicates across repeated resizes"
+    assert_contains "$tmux_reflow_out" "TMUX_DEV_ZOOM_CLEAN=1" "tmux foreground script zoom in/out + Ctrl-C + zoom out rescales cleanly"
   fi
 }
 

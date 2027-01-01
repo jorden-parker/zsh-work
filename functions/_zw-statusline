@@ -15,8 +15,9 @@ local action="${1:-}"
 # Internal helpers (function-local via anonymous/nested names or prefixed)
 # ---------------------------------------------------------------------------
 
-# Define helper functions once to keep every precmd fast.
-if (( ! $+functions[_zw_sl_config_file] )); then
+# Define helper functions once (or on version upgrade) to keep every precmd fast.
+if (( ${_zw_sl_helpers_ver:-0} != 3 || ! $+functions[_zw_sl_config_file] )); then
+typeset -g _zw_sl_helpers_ver=3
 
 _zw_sl_config_file() {
   local base="${XDG_CONFIG_HOME:-$HOME/.config}"
@@ -167,6 +168,7 @@ _zw_sl_init_defaults() {
   typeset -g _zw_sl_owned_rprompt=""
   typeset -g _zw_sl_wrap_pre=""
   typeset -g _zw_sl_wrap_suf=""
+  typeset -g _zw_sl_wrap_nl=""
   typeset -g _zw_sl_init_core=""
   typeset -g _zw_sl_venv_pin_core=""
   typeset -g _zw_sl_prev_venv_sig=""
@@ -180,9 +182,14 @@ _zw_sl_init_defaults() {
   typeset -g _zw_sl_last_exit=0
   typeset -g _zw_sl_transient_hooked=0
   typeset -g _zw_sl_prev_line_finish=""
+  typeset -g _zw_sl_line_init_hooked=0
   typeset -g _zw_sl_winch_hooked=0
   typeset -g _zw_sl_has_prev_winch=0
   typeset -g _zw_sl_last_cols=0
+  typeset -g _zw_sl_last_has_nl=0
+  typeset -g _zw_sl_last_l1_w=0
+  typeset -g _zw_sl_last_l2_w=0
+  typeset -g _zw_sl_needs_redraw=0
   typeset -g _zw_sl_async_fd=""
   typeset -g _zw_sl_async_pid=""
   typeset -g _zw_sl_async_gen=0
@@ -506,14 +513,25 @@ _zw_sl_matches_venv_prefix() {
   return 1
 }
 
+_zw_sl_extract_nl_invisible() {
+  # Extract any leading invisible marker immediately following the first newline in $1 -> sets REPLY.
+  REPLY=""
+  [[ "$1" == *$'\n'* ]] || return 0
+  local after_nl="${1#*$'\n'}"
+  local edge_pre="" edge_mid="" edge_suf=""
+  _zw_sl_extract_edge_invisible "$after_nl"
+  REPLY="$edge_pre"
+}
+
 _zw_sl_check_prompt_ownership() {
   # Determine whether current $PROMPT is still owned by zsh-work (including when wrapped by
   # terminal shell integration %{...%} / OSC markers or venv/conda activate/deactivate).
-  # Sets caller-scoped: zw_is_owned (0|1), zw_wrap_pre, zw_wrap_suf.
+  # Sets caller-scoped: zw_is_owned (0|1), zw_wrap_pre, zw_wrap_suf, zw_wrap_nl.
   setopt local_options extended_glob
   zw_is_owned=0
   zw_wrap_pre=""
   zw_wrap_suf=""
+  zw_wrap_nl=""
 
   local cur="${PROMPT:-}"
   local owned="${_zw_sl_owned_prompt:-}"
@@ -529,6 +547,7 @@ _zw_sl_check_prompt_ownership() {
     zw_is_owned=1
     zw_wrap_pre="${_zw_sl_wrap_pre:-}"
     zw_wrap_suf="${_zw_sl_wrap_suf:-}"
+    zw_wrap_nl="${_zw_sl_wrap_nl:-}"
     return 0
   fi
 
@@ -537,6 +556,7 @@ _zw_sl_check_prompt_ownership() {
     zw_is_owned=1
     zw_wrap_pre=""
     zw_wrap_suf=""
+    zw_wrap_nl=""
     return 0
   fi
 
@@ -549,6 +569,7 @@ _zw_sl_check_prompt_ownership() {
     zw_is_owned=1
     zw_wrap_pre=""
     zw_wrap_suf=""
+    zw_wrap_nl=""
     return 0
   fi
 
@@ -563,6 +584,7 @@ _zw_sl_check_prompt_ownership() {
       zw_is_owned=1
       zw_wrap_pre="$edge_pre"
       zw_wrap_suf="$edge_suf"
+      zw_wrap_nl=""
       return 0
     fi
   fi
@@ -576,6 +598,7 @@ _zw_sl_check_prompt_ownership() {
         zw_is_owned=1
         zw_wrap_pre="$pre"
         zw_wrap_suf="$suf"
+        zw_wrap_nl=""
         return 0
       fi
       # Check invisible + venv/conda prefix (e.g. "(.venv) %{133;A%}" or "%{133;A%}(.venv) ")
@@ -590,6 +613,7 @@ _zw_sl_check_prompt_ownership() {
         zw_is_owned=1
         zw_wrap_pre="$keep_pre"
         zw_wrap_suf="$suf"
+        zw_wrap_nl=""
         return 0
       fi
     fi
@@ -606,6 +630,8 @@ _zw_sl_check_prompt_ownership() {
       zw_is_owned=1
       zw_wrap_pre="$edge_pre"
       zw_wrap_suf="$edge_suf"
+      _zw_sl_extract_nl_invisible "$cur"
+      zw_wrap_nl="$REPLY"
       return 0
     fi
     # Check venv/conda prefix before any known core (e.g. "(.venv) <core>")
@@ -627,6 +653,8 @@ _zw_sl_check_prompt_ownership() {
         zw_is_owned=1
         zw_wrap_pre="$keep_pre"
         zw_wrap_suf="$keep_suf"
+        _zw_sl_extract_nl_invisible "$cur"
+        zw_wrap_nl="$REPLY"
         return 0
       fi
     fi
@@ -635,16 +663,72 @@ _zw_sl_check_prompt_ownership() {
   return 1
 }
 
+_zw_sl_dedupe_invisible() {
+  # Collapse duplicate invisible %{...%} / OSC tokens in wrapper strings -> sets REPLY.
+  local s="$1"
+  [[ -z "$s" ]] && { REPLY=""; return 0; }
+  local out="" tok="" tmp=""
+  integer cut=0
+  local -A seen=()
+  while [[ -n "$s" ]]; do
+    tok=""
+    if [[ "$s" == \%(|0)\{*\%\}* ]]; then
+      tmp="${s#*\%\}}"
+      cut=$(( ${#s} - ${#tmp} ))
+      tok="${s:0:$cut}"
+      s="$tmp"
+    elif [[ "$s" == $'\e]'* ]]; then
+      if [[ "$s" == *$'\a'* && ( "$s" != *$'\e\\'* || ${#s%%$'\a'*} -lt ${#s%%$'\e\\'*} ) ]]; then
+        tmp="${s#*$'\a'}"
+        cut=$(( ${#s} - ${#tmp} ))
+        tok="${s:0:$cut}"
+        s="$tmp"
+      elif [[ "$s" == *$'\e\\'* ]]; then
+        tmp="${s#*$'\e\\'}"
+        cut=$(( ${#s} - ${#tmp} ))
+        tok="${s:0:$cut}"
+        s="$tmp"
+      else
+        out+="$s"
+        break
+      fi
+    else
+      out+="$s"
+      break
+    fi
+    if (( ! ${+seen[$tok]} )); then
+      seen[$tok]=1
+      out+="$tok"
+    fi
+  done
+  REPLY="$out"
+}
+
 _zw_sl_apply_prompt() {
-  # Apply rendered core prompt/rprompt while preserving external invisible wrappers.
-  # Args: <core_prompt> <rprompt> <transient_core> <wrap_pre> <wrap_suf>
+  # Apply rendered core prompt/rprompt while preserving external invisible wrappers and
+  # recording exact visual line geometry for zero-artifact SIGWINCH reflow.
+  # Args: <core_prompt> <rprompt> <transient_core> <wrap_pre> <wrap_suf> [wrap_nl] [has_nl] [l1_w] [l2_w] [cols]
   local core="$1"
   local rp="$2"
   local trans_core="$3"
   local wpre="${4:-}"
   local wsuf="${5:-}"
+  local wnl="${6:-}"
+  local has_nl="${7:-0}"
+  local l1_w="${8:-0}"
+  local l2_w="${9:-0}"
+  local rendered_cols="${10:-${COLUMNS:-80}}"
 
-  local full="${wpre}${core}${wsuf}"
+  local REPLY=""
+  if [[ -n "$wpre" ]]; then _zw_sl_dedupe_invisible "$wpre"; wpre="$REPLY"; fi
+  if [[ -n "$wsuf" ]]; then _zw_sl_dedupe_invisible "$wsuf"; wsuf="$REPLY"; fi
+  if [[ -n "$wnl" ]]; then _zw_sl_dedupe_invisible "$wnl"; wnl="$REPLY"; fi
+
+  local wrapped_core="$core"
+  if [[ -n "$wnl" && "$core" == *$'\n'* ]]; then
+    wrapped_core="${core%%$'\n'*}"$'\n'"${wnl}${core#*$'\n'}"
+  fi
+  local full="${wpre}${wrapped_core}${wsuf}"
   local cur_venv_sig="${VIRTUAL_ENV:-}|${CONDA_DEFAULT_ENV:-}"
   if [[ "$cur_venv_sig" != "${_zw_sl_prev_venv_sig:-}" ]]; then
     if [[ -n "${VIRTUAL_ENV:-}" || -n "${CONDA_DEFAULT_ENV:-}" ]]; then
@@ -664,8 +748,12 @@ _zw_sl_apply_prompt() {
   typeset -g _zw_sl_owned_rprompt="$rp"
   typeset -g _zw_sl_wrap_pre="$wpre"
   typeset -g _zw_sl_wrap_suf="$wsuf"
+  typeset -g _zw_sl_wrap_nl="$wnl"
   typeset -g _zw_sl_transient_prompt="$trans_core"
-  typeset -g _zw_sl_last_cols="${COLUMNS:-80}"
+  typeset -g _zw_sl_last_cols="$rendered_cols"
+  typeset -g _zw_sl_last_has_nl="$has_nl"
+  typeset -g _zw_sl_last_l1_w="$l1_w"
+  typeset -g _zw_sl_last_l2_w="$l2_w"
   _zw_sl_record_owned_core "$core"
 }
 
@@ -2631,6 +2719,9 @@ _zw_sl_build_prompt() {
   out_transient_prompt="${sym_fmt} "
   out_prompt=""
   out_rprompt=""
+  out_has_nl=0
+  out_l1_w=0
+  out_l2_w=$(( sym_w + 1 ))
 
   # -------------------------------------------------------------------------
   # Responsive LEFT assembly & fitting (never exceeds terminal column budget)
@@ -2662,6 +2753,36 @@ _zw_sl_build_prompt() {
     fi
   fi
 
+  # Measure right-side critical alerts (non-zero exit / prod env) and leading right segment so
+  # medium-width panes tighten left spacing gracefully instead of dropping critical badges early.
+  local crit_r_w=0 first_r_w=0
+  if [[ "$style" != "compact" ]] && (( ${#right_plain} > 0 )); then
+    local r_sep_w=$(( ${(m)#ic[sep]} + 2 ))
+    local r_item_pad=0
+    if [[ "$style" == "pill" ]]; then
+      r_sep_w=1
+      r_item_pad=$pill_pad
+    fi
+    local ri=1 cw=0 crit_cnt=0
+    for (( ri = 1; ri <= ${#right_plain}; ri++ )); do
+      cw=$(( ${(m)#right_plain[ri]} + r_item_pad ))
+      (( ri == 1 )) && first_r_w=$cw
+      if (( right_prio[ri] > 0 )); then
+        (( crit_r_w += cw ))
+        (( crit_cnt > 0 )) && (( crit_r_w += r_sep_w ))
+        (( crit_cnt++ ))
+      fi
+    done
+  fi
+
+  local soft_left_budget=$left_budget
+  if [[ "$style" != "compact" ]] && (( crit_r_w > 0 && target >= 28 )); then
+    soft_left_budget=$(( target - crit_r_w - 2 ))
+    local min_soft=$(( target * 60 / 100 ))
+    (( soft_left_budget < min_soft )) && soft_left_budget=$min_soft
+    (( soft_left_budget > left_budget )) && soft_left_budget=$left_budget
+  fi
+
   local dir_max=$(( cols / 2 ))
   (( dir_max > 56 )) && dir_max=56
   (( dir_max < 8 )) && dir_max=8
@@ -2687,25 +2808,34 @@ _zw_sl_build_prompt() {
   fi
 
   # Tier 1: tighten spacing, compact identity & worktree badge, cap dir & branch
-  if (( l_len > left_budget && left_budget >= 3 )); then
+  if (( left_budget >= 3 )) && {
+    (( l_len > soft_left_budget )) ||
+    { [[ "$style" != "compact" ]] && (( first_r_w > 0 && target >= 40 && l_len + 2 + first_r_w > target )); }
+  }; then
     [[ "$style" != "pill" ]] && l_sep=" "
     wt_mode=1
     id_mode=1
-    dir_max=$(( left_budget * 45 / 100 ))
+    local t1_budget=$soft_left_budget
+    if [[ "$style" != "compact" ]] && (( first_r_w > 0 && t1_budget == left_budget && l_len + 2 + first_r_w > target )); then
+      t1_budget=$(( target - first_r_w - 2 ))
+      local min_t1=$(( target * 65 / 100 ))
+      (( t1_budget < min_t1 )) && t1_budget=$min_t1
+    fi
+    dir_max=$(( t1_budget * 45 / 100 ))
     (( dir_max < 8 )) && dir_max=8
-    branch_max=$(( left_budget * 40 / 100 ))
+    branch_max=$(( t1_budget * 40 / 100 ))
     (( branch_max < 12 )) && branch_max=12
     _zw_sl_assemble_left "$dir_max" "$branch_max" "$git_mode" "$wt_mode" "$id_mode"
     _zw_sl_measure_left_style
   fi
 
   # Tier 2: compact git indicators and drop worktree badge
-  if (( l_len > left_budget && left_budget >= 3 )); then
+  if (( l_len > soft_left_budget && left_budget >= 3 )); then
     git_mode=1
     wt_mode=2
-    dir_max=$(( left_budget * 45 / 100 ))
+    dir_max=$(( soft_left_budget * 45 / 100 ))
     (( dir_max < 8 )) && dir_max=8
-    branch_max=$(( left_budget * 35 / 100 ))
+    branch_max=$(( soft_left_budget * 35 / 100 ))
     (( branch_max < 10 )) && branch_max=10
     _zw_sl_assemble_left "$dir_max" "$branch_max" "$git_mode" "$wt_mode" "$id_mode"
     _zw_sl_measure_left_style
@@ -2824,6 +2954,9 @@ _zw_sl_build_prompt() {
       else
         out_prompt="${sym_fmt} "
       fi
+      out_has_nl=0
+      out_l1_w=0
+      out_l2_w=$prompt_w
       out_compact_gap=$(( cols - 1 - prompt_w - r_len ))
       (( out_compact_gap < 2 )) && out_compact_gap=2
       ;;
@@ -2856,17 +2989,26 @@ _zw_sl_build_prompt() {
         r_len=0
       fi
 
+      out_l2_w=$(( sym_w + 1 ))
       if [[ -n "$r_joined" && -n "$l_joined" ]]; then
         local gap=$(( target - l_len - r_len ))
         (( gap < 2 )) && gap=2
         _zw_sl_repeat "$gap" " "
         out_prompt="${l_joined}${REPLY}${r_joined}"$'\n'"${sym_fmt} "
+        out_has_nl=1
+        out_l1_w=$(( l_len + gap + r_len ))
       elif [[ -n "$r_joined" ]]; then
         out_prompt="${r_joined}"$'\n'"${sym_fmt} "
+        out_has_nl=1
+        out_l1_w=$r_len
       elif [[ -n "$l_joined" ]]; then
         out_prompt="${l_joined}"$'\n'"${sym_fmt} "
+        out_has_nl=1
+        out_l1_w=$l_len
       else
         out_prompt="${sym_fmt} "
+        out_has_nl=0
+        out_l1_w=0
       fi
       ;;
 
@@ -2889,11 +3031,15 @@ _zw_sl_build_prompt() {
       local r_len=0
       while (( ${#rp_fit} > 0 )); do
         r_len=0
+        local has_crit=0
         for (( i = 1; i <= ${#rp_fit}; i++ )); do
           (( r_len += ${(m)#rp_fit[i]} ))
           (( i > 1 )) && (( r_len += 1 ))
+          (( rprio_fit[i] > 0 )) && has_crit=1
         done
-        if (( l_len + min_gap + r_len <= target )); then
+        local eff_gap=$min_gap
+        (( l_len > 0 && has_crit && eff_gap > 1 )) && eff_gap=1
+        if (( l_len + eff_gap + r_len <= target )); then
           break
         fi
         _zw_sl_drop_right_one
@@ -2907,19 +3053,27 @@ _zw_sl_build_prompt() {
       fi
 
       local top_line="$l_joined"
+      local top_w=$l_len
       if [[ -n "$r_joined" && -n "$l_joined" ]]; then
         local gap=$(( target - l_len - r_len ))
         (( gap < 1 )) && gap=1
         _zw_sl_repeat "$gap" " "
         top_line="${l_joined}${REPLY}${r_joined}"
+        top_w=$(( l_len + gap + r_len ))
       elif [[ -n "$r_joined" ]]; then
         top_line="$r_joined"
+        top_w=$r_len
       fi
 
+      out_l2_w=$(( sym_w + 1 ))
       if [[ -n "$top_line" ]]; then
         out_prompt="${top_line}"$'\n'"${sym_fmt} "
+        out_has_nl=1
+        out_l1_w=$top_w
       else
         out_prompt="${sym_fmt} "
+        out_has_nl=0
+        out_l1_w=0
       fi
       ;;
 
@@ -2937,15 +3091,19 @@ _zw_sl_build_prompt() {
       local -a rp_fit=("${right_plain[@]}")
       local -a rprio_fit=("${right_prio[@]}")
       local r_len=0
-      local min_gap=3
+      local min_gap=2
       (( l_len == 0 )) && min_gap=0
       while (( ${#rp_fit} > 0 )); do
         r_len=0
+        local has_crit=0
         for (( i = 1; i <= ${#rp_fit}; i++ )); do
           (( r_len += ${(m)#rp_fit[i]} ))
           (( i > 1 )) && (( r_len += sep_w ))
+          (( rprio_fit[i] > 0 )) && has_crit=1
         done
-        if (( l_len + min_gap + r_len <= target )); then
+        local eff_gap=$min_gap
+        (( l_len > 0 && has_crit && eff_gap > 1 )) && eff_gap=1
+        if (( l_len + eff_gap + r_len <= target )); then
           break
         fi
         _zw_sl_drop_right_one
@@ -2970,37 +3128,51 @@ _zw_sl_build_prompt() {
       fi
 
       local top_line=""
+      local top_w=0
       if [[ -n "$r_body_fmt" && -n "$l_full" ]]; then
         local fill_len=$(( target - l_len - r_len - 2 ))
         if (( fill_len >= 1 )); then
           _zw_sl_repeat "$fill_len" "${ic[rule]}"
           _zw_sl_fg rule "$REPLY" 0
           top_line="${l_full} ${REPLY} ${r_body_fmt}"
+          top_w=$(( l_len + 1 + fill_len + 1 + r_len ))
         else
           local gap=$(( target - l_len - r_len ))
           (( gap < 1 )) && gap=1
           _zw_sl_repeat "$gap" " "
           top_line="${l_full}${REPLY}${r_body_fmt}"
+          top_w=$(( l_len + gap + r_len ))
         fi
       elif [[ -n "$r_body_fmt" ]]; then
         top_line="$r_body_fmt"
+        top_w=$r_len
       elif [[ -n "$l_full" ]]; then
         local fill_len=$(( target - l_len - 1 ))
         if (( sleek_prefix_mode == 0 && fill_len >= 2 )); then
           _zw_sl_repeat "$fill_len" "${ic[rule]}"
           _zw_sl_fg rule "$REPLY" 0
           top_line="${l_full} ${REPLY}"
+          top_w=$(( l_len + 1 + fill_len ))
         else
           top_line="${l_full}"
+          top_w=$l_len
         fi
       fi
 
       local bot_line="${bl_fmt}${sym_fmt} "
-      (( sleek_prefix_mode != 0 || cols <= 6 )) && bot_line="${sym_fmt} "
+      out_l2_w=$(( ${(m)#ic[bot_left]} + sym_w + 1 ))
+      if (( sleek_prefix_mode != 0 || cols <= 6 )); then
+        bot_line="${sym_fmt} "
+        out_l2_w=$(( sym_w + 1 ))
+      fi
       if [[ -n "$top_line" ]]; then
         out_prompt="${top_line}"$'\n'"${bot_line}"
+        out_has_nl=1
+        out_l1_w=$top_w
       else
         out_prompt="${bot_line}"
+        out_has_nl=0
+        out_l1_w=0
       fi
       ;;
   esac
@@ -3343,6 +3515,7 @@ _zw_sl_async_cb() {
   if (( got_update )) && _zw_sl_can_reset_prompt; then
     if _zw-statusline async-apply "$_zw_psubst"; then
       zle reset-prompt 2>/dev/null || true
+      zle -R 2>/dev/null || true
     fi
   fi
 }
@@ -3373,15 +3546,60 @@ _zw_sl_start_async() {
 # Hook management & lifecycle actions
 # ---------------------------------------------------------------------------
 
+_zw_sl_should_compensate_reflow() {
+  # Return 0 if the active terminal reflows wrapped lines on width shrink without native
+  # prompt erasure (e.g. tmux, or Ghostty/iTerm2/Terminal.app/Alacritty/WezTerm/VS Code
+  # when OSC 133;A;cl=line is not active), so TRAPWINCH compensates for lines orphaned by
+  # zsh's pre-trap C-level zrefresh().
+  local wpre="${1:-}"
+  case "${(L)ZSH_WORK_STATUSLINE_REFLOW_COMPENSATE:-}" in
+    1|on|true|yes)  return 0 ;;
+    0|off|false|no) return 1 ;;
+  esac
+  [[ "${TERM:-}" == "dumb" ]] && return 1
+
+  # tmux always reflows grids on resize (grid_reflow) and never erases prompts on cl=line,
+  # even if Ghostty/Kitty shell integration was manually sourced inside tmux.
+  if [[ -n "${TMUX:-}" || "${TERM:-}" == tmux* ]]; then
+    return 0
+  fi
+
+  # Outside tmux, Ghostty/Kitty shell integration with OSC 133;A;cl=line erases prompts natively.
+  if [[ "$wpre" == *$'\e]133;A;'*cl=line* ]]; then
+    return 1
+  fi
+
+  if [[ -n "${GHOSTTY_RESOURCES_DIR:-}" || -n "${KITTY_WINDOW_ID:-}" || \
+        -n "${WEZTERM_PANE:-}" || -n "${ALACRITTY_WINDOW_ID:-}" || -n "${ALACRITTY_SOCKET:-}" || \
+        -n "${ITERM_SESSION_ID:-}" || -n "${VTE_VERSION:-}" || -n "${KONSOLE_VERSION:-}" || \
+        -n "${WT_SESSION:-}" ]]; then
+    return 0
+  fi
+
+  case "${TERM_PROGRAM:-}" in
+    ghostty|iTerm.app|Apple_Terminal|WezTerm|vscode|Alacritty|Hyper|Tabby|WarpTerminal|rio|zed)
+      return 0
+      ;;
+  esac
+
+  case "${TERM:-}" in
+    *ghostty*|*kitty*|*alacritty*|*wezterm*|*foot*|*vte*|*konsole*)
+      return 0
+      ;;
+  esac
+
+  return 1
+}
+
 _zw_sl_attach_winch() {
-  (( _zw_sl_winch_hooked )) && return 0
+  setopt local_options extended_glob no_local_traps
   [[ -o interactive ]] || return 0
 
-  # Save any pre-existing TRAPWINCH so we chain instead of clobbering it.
+  # Save any pre-existing (or newly installed) TRAPWINCH so we chain instead of clobbering it.
   if (( $+functions[TRAPWINCH] )) && [[ "${functions[TRAPWINCH]}" != *"_zw_sl_handle_winch"* ]]; then
     functions[_zw_sl_prev_winch]="${functions[TRAPWINCH]}"
     _zw_sl_has_prev_winch=1
-  else
+  elif (( ! _zw_sl_winch_hooked )); then
     _zw_sl_has_prev_winch=0
   fi
 
@@ -3390,31 +3608,102 @@ _zw_sl_attach_winch() {
     setopt local_options extended_glob
     local _zw_psubst="${1:-0}"
     (( ${_zw_sl_active:-0} )) || return 0
-    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf="" zw_wrap_nl=""
     _zw_sl_check_prompt_ownership || return 0
     local cur_cols="${COLUMNS:-80}"
-    if [[ "$cur_cols" == <-> ]] && (( cur_cols == ${_zw_sl_last_cols:-0} )); then
+    local old_cols="${_zw_sl_last_cols:-0}"
+    if [[ "$cur_cols" == <-> ]] && (( cur_cols == old_cols && ! ${_zw_sl_needs_redraw:-0} )); then
       return 0
     fi
-    _zw-statusline winch "$_zw_psubst" "$zw_wrap_pre" "$zw_wrap_suf"
+
+    # Snapshot pre-resize visual geometry before `winch` updates `_zw_sl_last_*`.
+    integer old_has_nl="${_zw_sl_last_has_nl:-0}"
+    integer old_l1_w="${_zw_sl_last_l1_w:-0}"
+    integer old_l2_w="${_zw_sl_last_l2_w:-0}"
+    local old_had_rprompt=0
+    [[ -n "${_zw_sl_owned_rprompt:-}" ]] && old_had_rprompt=1
+
+    # When a reflowing terminal (tmux, Ghostty without cl=line, iTerm2, etc.) shrinks width,
+    # it wraps the existing prompt lines BEFORE zsh's C-level zrefresh() runs. Because zrefresh()
+    # only moves up by the OLD row count, the top `extra` wrapped rows are left orphaned above
+    # the re-drawn prompt. Moving up `extra` rows before `zle reset-prompt` lets ZLE clear
+    # back to the exact original prompt origin with zero ghost lines.
+    integer extra=0 r1_new=0 r2_new=0
+    if [[ "$cur_cols" == <-> && "$old_cols" == <-> ]] && (( old_cols > 0 && cur_cols > 0 && cur_cols < old_cols )); then
+      if (( old_has_nl && old_l1_w > 0 )); then
+        integer r1_old=$(( (old_l1_w + old_cols - 1) / old_cols ))
+        r1_new=$(( (old_l1_w + cur_cols - 1) / cur_cols ))
+        (( r1_new > r1_old )) && (( extra += r1_new - r1_old ))
+      fi
+
+      local lb="${LBUFFER:-}"
+      if [[ "$lb" == *$'\n'* ]]; then
+        local -a lb_lines=("${(@f)lb}")
+        [[ "$lb" == *$'\n' ]] && lb_lines+=("")
+        local idx=1
+        for (( idx = 1; idx <= ${#lb_lines}; idx++ )); do
+          integer lw=${(m)#lb_lines[idx]}
+          (( idx == 1 )) && (( lw += old_l2_w ))
+          if (( idx < ${#lb_lines} )); then
+            integer lo=1 ln=1
+            (( lw > 0 )) && lo=$(( (lw + old_cols - 1) / old_cols ))
+            (( lw > 0 )) && ln=$(( (lw + cur_cols - 1) / cur_cols ))
+            (( ln > lo )) && (( extra += ln - lo ))
+            (( r2_new += ln ))
+          else
+            integer co=$(( lw / old_cols ))
+            integer cn=$(( lw / cur_cols ))
+            (( cn > co )) && (( extra += cn - co ))
+            (( r2_new += cn ))
+          fi
+        done
+      else
+        integer c_pos=$(( old_l2_w + ${(m)#lb} ))
+        integer r2_old=$(( c_pos / old_cols ))
+        r2_new=$(( c_pos / cur_cols ))
+        (( r2_new > r2_old )) && (( extra += r2_new - r2_old ))
+      fi
+    fi
+
+    _zw-statusline winch "$_zw_psubst" "$zw_wrap_pre" "$zw_wrap_suf" "$zw_wrap_nl"
     if _zw_sl_can_reset_prompt; then
+      if _zw_sl_should_compensate_reflow "$zw_wrap_pre" && [[ -n "${TTY:-}" && -w "${TTY:-}" ]]; then
+        if (( extra > 0 )); then
+          # CUU (\e[nA) stops at row 0 and never scrolls; also clear wrapped rows below (\e[J).
+          integer max_up=$(( ${LINES:-24} - 1 ))
+          (( max_up < 0 )) && max_up=0
+          (( extra > max_up )) && extra=$max_up
+          (( extra > 0 )) && print -rn -- $'\e['"${extra}A"$'\e[J' >| "$TTY"
+        elif [[ "$cur_cols" == <-> && "$old_cols" == <-> ]] && (( cur_cols < old_cols && old_had_rprompt )); then
+          # Shrinking a 1-line prompt with RPROMPT (e.g. compact style) wraps RPROMPT onto
+          # the row below the cursor; erase to end of screen before ZLE redraws.
+          print -rn -- $'\e[J' >| "$TTY"
+        fi
+      fi
+      _zw_sl_needs_redraw=0
       zle reset-prompt 2>/dev/null || true
+      zle -R 2>/dev/null || true
+    else
+      _zw_sl_needs_redraw=1
     fi
   }
 
-  TRAPWINCH() {
-    local _zw_psubst=0
-    [[ -o prompt_subst ]] && _zw_psubst=1
-    if (( ${_zw_sl_has_prev_winch:-0} )) && (( $+functions[_zw_sl_prev_winch] )); then
-      _zw_sl_prev_winch "$@"
-    fi
-    _zw_sl_handle_winch "$_zw_psubst"
-  }
+  if (( ! _zw_sl_winch_hooked )) || [[ "${functions[TRAPWINCH]:-}" != *"_zw_sl_handle_winch"* ]]; then
+    TRAPWINCH() {
+      local _zw_psubst=0
+      [[ -o prompt_subst ]] && _zw_psubst=1
+      if (( ${_zw_sl_has_prev_winch:-0} )) && (( $+functions[_zw_sl_prev_winch] )); then
+        _zw_sl_prev_winch "$@"
+      fi
+      _zw_sl_handle_winch "$_zw_psubst"
+    }
+  fi
 
   _zw_sl_winch_hooked=1
 }
 
 _zw_sl_detach_winch() {
+  setopt local_options extended_glob no_local_traps
   (( ! _zw_sl_winch_hooked )) && return 0
   if (( _zw_sl_has_prev_winch )) && (( $+functions[_zw_sl_prev_winch] )); then
     functions[TRAPWINCH]="${functions[_zw_sl_prev_winch]}"
@@ -3425,6 +3714,51 @@ _zw_sl_detach_winch() {
   (( $+functions[_zw_sl_handle_winch] )) && unfunction _zw_sl_handle_winch 2>/dev/null || true
   _zw_sl_has_prev_winch=0
   _zw_sl_winch_hooked=0
+}
+
+_zw_sl_attach_line_init() {
+  [[ -o interactive && -o zle ]] || return 0
+  (( $+builtins[zle] )) || return 0
+
+  if (( $+widgets[zle-line-init] )) && [[ "${widgets[zle-line-init]:-}" != "user:_zw_sl_zle_line_init" ]]; then
+    zle -A zle-line-init ._zw_sl_orig_zle_line_init 2>/dev/null || true
+  fi
+
+  _zw_sl_zle_line_init() {
+    local _zw_psubst=0
+    [[ -o prompt_subst ]] && _zw_psubst=1
+    emulate -L zsh
+    setopt local_options extended_glob
+    if (( $+widgets[._zw_sl_orig_zle_line_init] )); then
+      zle ._zw_sl_orig_zle_line_init -- "$@" 2>/dev/null || true
+    fi
+    if (( ${_zw_sl_active:-0} )) && { (( ${_zw_sl_needs_redraw:-0} )) || [[ "${COLUMNS:-80}" != "${_zw_sl_last_cols:-0}" ]]; }; then
+      local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf="" zw_wrap_nl=""
+      if _zw_sl_check_prompt_ownership; then
+        _zw-statusline winch "$_zw_psubst" "$zw_wrap_pre" "$zw_wrap_suf" "$zw_wrap_nl"
+        _zw_sl_needs_redraw=0
+        zle reset-prompt 2>/dev/null || true
+        zle -R 2>/dev/null || true
+      fi
+    fi
+  }
+
+  zle -N zle-line-init _zw_sl_zle_line_init 2>/dev/null || true
+  _zw_sl_line_init_hooked=1
+}
+
+_zw_sl_detach_line_init() {
+  (( ! ${_zw_sl_line_init_hooked:-0} )) && return 0
+  if (( $+builtins[zle] )); then
+    if (( $+widgets[._zw_sl_orig_zle_line_init] )); then
+      zle -A ._zw_sl_orig_zle_line_init zle-line-init 2>/dev/null || true
+      zle -D ._zw_sl_orig_zle_line_init 2>/dev/null || true
+    elif [[ "${widgets[zle-line-init]:-}" == "user:_zw_sl_zle_line_init" ]]; then
+      zle -D zle-line-init 2>/dev/null || true
+    fi
+  fi
+  (( $+functions[_zw_sl_zle_line_init] )) && unfunction _zw_sl_zle_line_init 2>/dev/null || true
+  _zw_sl_line_init_hooked=0
 }
 
 _zw_sl_attach_transient() {
@@ -3451,10 +3785,10 @@ _zw_sl_attach_transient() {
     if [[ -n "${_zw_sl_prev_line_finish:-}" ]] && (( $+functions[$_zw_sl_prev_line_finish] )); then
       "$_zw_sl_prev_line_finish" "$@"
     fi
-    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf="" zw_wrap_nl=""
     if (( ${_zw_sl_active:-0} && ${_zw_sl_transient:-0} )) && _zw_sl_check_prompt_ownership; then
       local tcore="${_zw_sl_transient_prompt:-❯ }"
-      _zw_sl_apply_prompt "$tcore" "" "$tcore" "$zw_wrap_pre" "$zw_wrap_suf"
+      _zw_sl_apply_prompt "$tcore" "" "$tcore" "$zw_wrap_pre" "$zw_wrap_suf" "" 0 0 2
       zle reset-prompt 2>/dev/null || true
     fi
   }
@@ -3481,7 +3815,7 @@ _zw_sl_do_enable() {
   zmodload zsh/datetime 2>/dev/null || true
   autoload -Uz add-zsh-hook
 
-  local init_pre="" init_suf=""
+  local init_pre="" init_suf="" init_nl=""
   if (( ! _zw_sl_active )); then
     _zw_sl_saved_prompt="${PROMPT:-${PS1:-}}"
     _zw_sl_saved_rprompt="${RPROMPT:-${RPS1:-}}"
@@ -3490,10 +3824,11 @@ _zw_sl_do_enable() {
     init_pre="$edge_pre"
     init_suf="$edge_suf"
   else
-    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf="" zw_wrap_nl=""
     if _zw_sl_check_prompt_ownership; then
       init_pre="$zw_wrap_pre"
       init_suf="$zw_wrap_suf"
+      init_nl="$zw_wrap_nl"
     fi
   fi
 
@@ -3517,10 +3852,11 @@ _zw_sl_do_enable() {
 
     # If the user or another prompt framework genuinely replaced PROMPT, step aside cleanly
     # (while tolerating terminal shell-integration %{...%} wrappers and venv/conda prefixes).
-    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf="" zw_wrap_nl=""
     if ! _zw_sl_check_prompt_ownership; then
       _zw_sl_active=0
       _zw_sl_detach_winch
+      _zw_sl_detach_line_init
       _zw_sl_detach_transient
       add-zsh-hook -d preexec _zw_sl_preexec 2>/dev/null || true
       add-zsh-hook -d precmd _zw_sl_precmd 2>/dev/null || true
@@ -3534,10 +3870,24 @@ _zw_sl_do_enable() {
       _zw_sl_owned_rprompt=""
       _zw_sl_wrap_pre=""
       _zw_sl_wrap_suf=""
+      _zw_sl_wrap_nl=""
       return 0
     fi
 
-    _zw-statusline precmd "$_zw_code" "$_zw_psubst" "$zw_wrap_pre" "$zw_wrap_suf"
+    # If another plugin overwrote TRAPWINCH after init.zsh, re-chain cleanly.
+    if [[ "${functions[TRAPWINCH]:-}" != *"_zw_sl_handle_winch"* ]]; then
+      _zw_sl_attach_winch
+    fi
+
+    # If Ghostty's _ghostty_precmd runs after us in precmd_functions, let it re-apply
+    # its own OSC 133 marks cleanly rather than stacking duplicate marks after resizes.
+    if [[ "${precmd_functions[-1]:-}" == "_ghostty_precmd" && -n "${_ghostty_state:-}" ]]; then
+      zw_wrap_pre=""
+      zw_wrap_suf=""
+      zw_wrap_nl=""
+    fi
+
+    _zw-statusline precmd "$_zw_code" "$_zw_psubst" "$zw_wrap_pre" "$zw_wrap_suf" "$zw_wrap_nl"
   }
 
   _zw_sl_chpwd() {
@@ -3548,9 +3898,9 @@ _zw_sl_do_enable() {
     (( ${_zw_sl_active:-0} )) || return 0
     # Only refresh on chpwd when inside ZLE (e.g. fzf Alt-C widget); normal `cd` runs precmd next.
     if _zw_sl_can_reset_prompt; then
-      local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+      local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf="" zw_wrap_nl=""
       if _zw_sl_check_prompt_ownership; then
-        _zw-statusline chpwd "$_zw_psubst" "$zw_wrap_pre" "$zw_wrap_suf"
+        _zw-statusline chpwd "$_zw_psubst" "$zw_wrap_pre" "$zw_wrap_suf" "$zw_wrap_nl"
         zle reset-prompt 2>/dev/null || true
       fi
     fi
@@ -3571,8 +3921,10 @@ _zw_sl_do_enable() {
   _zw_sl_cmd_start=""
   _zw_sl_last_duration=""
   _zw_sl_last_exit=0
+  _zw_sl_needs_redraw=0
 
   _zw_sl_attach_winch
+  _zw_sl_attach_line_init
   if (( _zw_sl_transient )); then
     _zw_sl_attach_transient
   else
@@ -3582,8 +3934,14 @@ _zw_sl_do_enable() {
   # Render immediately so the very next prompt (and ownership check) is initialized.
   local psubst="${1:-0}"
   local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
-  _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" 0 "" "$psubst" 0 0 1
-  _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$init_pre" "$init_suf"
+  local out_has_nl=0 out_l1_w=0 out_l2_w=2
+  local build_cols="${COLUMNS:-80}"
+  _zw_sl_build_prompt "" "" "" "$build_cols" 0 "" "$psubst" 0 0 1
+  if [[ "${COLUMNS:-80}" != "$build_cols" ]]; then
+    build_cols="${COLUMNS:-80}"
+    _zw_sl_build_prompt "" "" "" "$build_cols" 0 "" "$psubst" 0 1 0
+  fi
+  _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$init_pre" "$init_suf" "$init_nl" "$out_has_nl" "$out_l1_w" "$out_l2_w" "$build_cols"
 }
 
 _zw_sl_do_disable() {
@@ -3595,13 +3953,14 @@ _zw_sl_do_disable() {
   add-zsh-hook -d chpwd _zw_sl_chpwd 2>/dev/null || true
   add-zsh-hook -d zshexit _zw_sl_zshexit 2>/dev/null || true
   _zw_sl_detach_winch
+  _zw_sl_detach_line_init
   _zw_sl_detach_transient
   if (( $+builtins[zle] )); then
     zle -D _zw_sl_async_cb 2>/dev/null || true
   fi
 
   if (( _zw_sl_active )); then
-    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf="" zw_wrap_nl=""
     if _zw_sl_check_prompt_ownership; then
       if [[ -n "$zw_wrap_pre" && "$_zw_sl_saved_prompt" != "${zw_wrap_pre}"* ]]; then
         PROMPT="${zw_wrap_pre}${_zw_sl_saved_prompt}${zw_wrap_suf}"
@@ -3620,6 +3979,7 @@ _zw_sl_do_disable() {
   _zw_sl_owned_rprompt=""
   _zw_sl_wrap_pre=""
   _zw_sl_wrap_suf=""
+  _zw_sl_wrap_nl=""
   _zw_sl_init_core=""
   _zw_sl_venv_pin_core=""
   _zw_sl_prev_venv_sig=""
@@ -3628,6 +3988,10 @@ _zw_sl_do_disable() {
   _zw_sl_snap_ready=0
   _zw_sl_snap_epoch=0
   _zw_sl_last_cols=0
+  _zw_sl_last_has_nl=0
+  _zw_sl_last_l1_w=0
+  _zw_sl_last_l2_w=0
+  _zw_sl_needs_redraw=0
 }
 
 fi # end once-only helper definitions
@@ -3656,7 +4020,8 @@ case "$action" in
       *)
         if (( ${_zw_sl_active:-0} )); then
           _zw_sl_load_config_file
-          _zw-statusline refresh "$psubst"
+          _zw_sl_do_enable "$psubst"
+          (( _zw_sl_refresh == 0 )) && _zw_sl_stop_async
         elif _zw_sl_is_stock_prompt; then
           _zw_sl_do_enable "$psubst"
         fi
@@ -3682,6 +4047,7 @@ case "$action" in
     local psubst="${2:-0}"
     local wpre="${3:-}"
     local wsuf="${4:-}"
+    local wnl="${5:-}"
     zmodload zsh/datetime 2>/dev/null || true
 
     if (( _zw_sl_cmd_running )); then
@@ -3700,10 +4066,17 @@ case "$action" in
     fi
     _zw_sl_cmd_running=0
     _zw_sl_cmd_start=""
+    _zw_sl_needs_redraw=0
 
     local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
-    _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 0 1
-    _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$wpre" "$wsuf"
+    local out_has_nl=0 out_l1_w=0 out_l2_w=2
+    local build_cols="${COLUMNS:-80}"
+    _zw_sl_build_prompt "" "" "" "$build_cols" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 0 1
+    if [[ "${COLUMNS:-80}" != "$build_cols" ]]; then
+      build_cols="${COLUMNS:-80}"
+      _zw_sl_build_prompt "" "" "" "$build_cols" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 1 0
+    fi
+    _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$wpre" "$wsuf" "$wnl" "$out_has_nl" "$out_l1_w" "$out_l2_w" "$build_cols"
     _zw_sl_start_async
     return 0
     ;;
@@ -3713,10 +4086,18 @@ case "$action" in
     local psubst="${1:-0}"
     local wpre="${2:-}"
     local wsuf="${3:-}"
+    local wnl="${4:-}"
     (( _zw_sl_active )) || return 0
+    _zw_sl_needs_redraw=0
     local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
-    _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 0 1
-    _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$wpre" "$wsuf"
+    local out_has_nl=0 out_l1_w=0 out_l2_w=2
+    local build_cols="${COLUMNS:-80}"
+    _zw_sl_build_prompt "" "" "" "$build_cols" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 0 1
+    if [[ "${COLUMNS:-80}" != "$build_cols" ]]; then
+      build_cols="${COLUMNS:-80}"
+      _zw_sl_build_prompt "" "" "" "$build_cols" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 1 0
+    fi
+    _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$wpre" "$wsuf" "$wnl" "$out_has_nl" "$out_l1_w" "$out_l2_w" "$build_cols"
     _zw_sl_start_async
     return 0
     ;;
@@ -3727,22 +4108,29 @@ case "$action" in
     _zw_sl_init_defaults
     local psubst="${1:-0}"
     (( _zw_sl_active )) || return 1
-    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
+    local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf="" zw_wrap_nl=""
     if ! _zw_sl_check_prompt_ownership; then
       _zw_sl_stop_async
       return 1
     fi
     local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
+    local out_has_nl=0 out_l1_w=0 out_l2_w=2
     local use_snap=0
     if (( _zw_sl_snap_ready )) && [[ "$_zw_sl_snap_pwd" == "$PWD" ]]; then
       use_snap=1
     fi
-    _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 "$use_snap" "$(( ! use_snap ))"
-    local new_full="${zw_wrap_pre}${out_prompt}${zw_wrap_suf}"
-    if [[ "$new_full" == "${PROMPT:-}" && "$out_rprompt" == "${RPROMPT:-}" ]]; then
+    local build_cols="${COLUMNS:-80}"
+    _zw_sl_build_prompt "" "" "" "$build_cols" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 "$use_snap" "$(( ! use_snap ))"
+    local wrapped_out="$out_prompt"
+    if [[ -n "$zw_wrap_nl" && "$out_prompt" == *$'\n'* ]]; then
+      wrapped_out="${out_prompt%%$'\n'*}"$'\n'"${zw_wrap_nl}${out_prompt#*$'\n'}"
+    fi
+    local new_full="${zw_wrap_pre}${wrapped_out}${zw_wrap_suf}"
+    if [[ "$new_full" == "${PROMPT:-}" && "$out_rprompt" == "${RPROMPT:-}" ]] && (( ! ${_zw_sl_needs_redraw:-0} )); then
       return 1
     fi
-    _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$zw_wrap_pre" "$zw_wrap_suf"
+    _zw_sl_needs_redraw=0
+    _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$zw_wrap_pre" "$zw_wrap_suf" "$zw_wrap_nl" "$out_has_nl" "$out_l1_w" "$out_l2_w" "$build_cols"
     return 0
     ;;
 
@@ -3751,20 +4139,24 @@ case "$action" in
     local psubst="${1:-0}"
     local wpre="${2:-}"
     local wsuf="${3:-}"
+    local wnl="${4:-}"
     (( _zw_sl_active )) || return 0
     zmodload zsh/datetime 2>/dev/null || true
     local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
+    local out_has_nl=0 out_l1_w=0 out_l2_w=2
     local use_snap=0
-    integer max_age="${_zw_sl_refresh:-5}"
-    (( max_age < 5 )) && max_age=5
     if (( _zw_sl_snap_ready )) && [[ "$_zw_sl_snap_pwd" == "$PWD" ]]; then
+      # Always zero-fork when live async watcher is running, or within 60s when refresh=off,
+      # so dragging pane borders / zooming never blocks on git status. Live clock, jobs, and
+      # env vars still refresh on every resize.
       integer age=$(( ${EPOCHSECONDS:-0} - ${_zw_sl_snap_epoch:-0} ))
-      if (( age >= 0 && age < max_age )); then
+      if (( _zw_sl_refresh > 0 || (age >= 0 && age < 60) )); then
         use_snap=1
       fi
     fi
-    _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 "$use_snap" "$(( ! use_snap ))"
-    _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$wpre" "$wsuf"
+    local build_cols="${COLUMNS:-80}"
+    _zw_sl_build_prompt "" "" "" "$build_cols" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 "$use_snap" "$(( ! use_snap ))"
+    _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$wpre" "$wsuf" "$wnl" "$out_has_nl" "$out_l1_w" "$out_l2_w" "$build_cols"
     return 0
     ;;
 
@@ -3773,17 +4165,25 @@ case "$action" in
     local psubst="${1:-0}"
     if (( _zw_sl_active )); then
       _zw_sl_attach_winch
+      _zw_sl_attach_line_init
       if (( _zw_sl_transient )); then
         _zw_sl_attach_transient
       else
         _zw_sl_detach_transient
       fi
       (( _zw_sl_refresh == 0 )) && _zw_sl_stop_async
-      local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf=""
-      _zw_sl_check_prompt_ownership || { zw_wrap_pre=""; zw_wrap_suf=""; }
+      local zw_is_owned=0 zw_wrap_pre="" zw_wrap_suf="" zw_wrap_nl=""
+      _zw_sl_check_prompt_ownership || { zw_wrap_pre=""; zw_wrap_suf=""; zw_wrap_nl=""; }
+      _zw_sl_needs_redraw=0
       local out_prompt="" out_rprompt="" out_transient_prompt="" out_compact_gap=2
-      _zw_sl_build_prompt "" "" "" "${COLUMNS:-80}" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 0 1
-      _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$zw_wrap_pre" "$zw_wrap_suf"
+      local out_has_nl=0 out_l1_w=0 out_l2_w=2
+      local build_cols="${COLUMNS:-80}"
+      _zw_sl_build_prompt "" "" "" "$build_cols" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 0 1
+      if [[ "${COLUMNS:-80}" != "$build_cols" ]]; then
+        build_cols="${COLUMNS:-80}"
+        _zw_sl_build_prompt "" "" "" "$build_cols" "$_zw_sl_last_exit" "$_zw_sl_last_duration" "$psubst" 0 1 0
+      fi
+      _zw_sl_apply_prompt "$out_prompt" "$out_rprompt" "$out_transient_prompt" "$zw_wrap_pre" "$zw_wrap_suf" "$zw_wrap_nl" "$out_has_nl" "$out_l1_w" "$out_l2_w" "$build_cols"
     fi
     return 0
     ;;

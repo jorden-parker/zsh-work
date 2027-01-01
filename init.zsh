@@ -40,7 +40,9 @@ fi
 
   # Enable the work statusline in interactive shells unless disabled or a custom prompt is already set.
   if [[ -o interactive ]] && [[ -f "$fn_dir/_zw-statusline" ]]; then
-    (( $+functions[_zw-statusline] )) || autoload -Uz _zw-statusline
+    # Reload internal statusline engine cleanly when init.zsh is re-sourced in an active shell.
+    (( $+functions[_zw-statusline] )) && unfunction _zw-statusline 2>/dev/null || true
+    autoload -Uz _zw-statusline
     _zw-statusline auto-init "$_zw_psubst"
   fi
 }
